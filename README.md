@@ -46,6 +46,7 @@ GraspGenX is a cross-embodiment grasp generation framework that produces high-qu
 3. [Installation](#installation)
    - [Docker](#installation-with-docker)
    - [uv Installation](#installation-with-uv)
+   - [RealSense on Jetson](#realsense-on-jetson)
 4. [Inference Demos](#inference-demos)
    - [Object Point Clouds](#predicting-grasps-for-segmented-object-point-clouds)
    - [Object Meshes](#predicting-grasps-for-object-meshes)
@@ -84,6 +85,55 @@ Install [uv](https://docs.astral.sh/uv/getting-started/installation/) if you don
 git clone https://github.com/NVlabs/GraspGenX.git && cd GraspGenX && uv sync
 ```
 > **Note:** `pip install -e .` also works inside a conda or Python virtual environment with python=3.10/3.11 .
+
+### RealSense on Jetson
+
+Install the librealsense SDK on the Jetson host (JetPack 6 / Ubuntu 22.04):
+
+```bash
+sudo apt-get update
+sudo apt-get install -y curl gnupg lsb-release apt-transport-https
+sudo mkdir -p /etc/apt/keyrings
+curl -sSf https://librealsense.realsenseai.com/Debian/librealsenseai.asc | \
+  gpg --dearmor | sudo tee /etc/apt/keyrings/librealsenseai.gpg > /dev/null
+echo "deb [signed-by=/etc/apt/keyrings/librealsenseai.gpg] https://librealsense.realsenseai.com/Debian/apt-repo $(lsb_release -cs) main" | \
+  sudo tee /etc/apt/sources.list.d/librealsense.list
+sudo apt-get update
+sudo apt-get install -y librealsense2-utils librealsense2-dev
+```
+
+Then install GraspGenX with its optional Python bindings and verify the import:
+
+```bash
+uv sync --extra realsense
+uv run python -c "import pyrealsense2 as rs; print(rs)"
+```
+
+`librealsense2-utils` provides `realsense-viewer` and other SDK tools. If the
+camera is not detected on your Jetson, consult the [official Jetson setup
+guide](https://github.com/realsenseai/librealsense/blob/master/doc/installation_jetson.md);
+some Jetson/kernel combinations require the RealSense kernel-driver patch.
+
+Install FastSAM's Ultralytics dependency and run the demo:
+
+```bash
+uv sync --extra realsense --extra fastsam --no-install-package opencv-python
+uv run python scripts/realsense_demo.py
+```
+
+The project uses `opencv-contrib-python` for its ArUco APIs, so skip
+Ultralytics' overlapping `opencv-python` wheel during installation. The
+`FastSAM-s.pt` checkpoint is downloaded on first use. FastSAM segments the
+original RGB frame; the table/bottom-filtered valid-pixel mask selects
+proposals, while the displayed segmentation preserves each selected
+proposal's full extent.
+
+In table mode, the demo uses the D435i accelerometer during its initial
+warm-up to estimate gravity, then constrains RANSAC to table planes within
+25 degrees of horizontal. This works with an oblique camera view; keep the
+camera still during startup and ensure the visible table is approximately
+level. The retained side is chosen using gravity rather than the camera
+viewing direction.
 
 ### Installation with Docker
 Training has only been tested inside the Docker.

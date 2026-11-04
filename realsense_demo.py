@@ -1,0 +1,486 @@
+import argparse
+from pathlib import Path
+import time
+
+import numpy as np
+import pyrealsense2 as rs
+import torch
+import trimesh
+from ultralytics import FastSAM
+
+from graspgenx import get_checkpoints_version_dir
+from graspgenx.grasp_server import GraspGenXSampler
+from graspgenx.samplers import run_planner_on_batch
+from graspgenx.utils.checkpoint_io import load_model_cfg
+from graspgenx.utils.collision_filter import filter_colliding_grasps
+from graspgenx.utils.viser_utils import (
+    create_visualizer,
+    get_color_from_score,
+    visualize_bbox,
+    visualize_mesh,
+    visualize_pointcloud,
+    visualize_x_grasp,
+)
+from utils.scene_filters import (
+    apply_table_filter,
+    detect_bin_walls,
+    remove_bottom_region,
+    segment_valid_objects,
+)
+
+SCENE_MODES = ("table", "bin")
+BOTTOM_CROP_FRACTION = 0.20
+RANSAC_DISTANCE_THRESHOLD_M = 0.005
+FASTSAM_DEFAULT_MODEL = "FastSAM-s.pt"
+FASTSAM_IMAGE_SIZE = 1024
+FASTSAM_CONFIDENCE = 0.8
+FASTSAM_IOU = 0.9
+FASTSAM_MIN_SEED_OVERLAP = 0.20
+DEFAULT_NUM_GRASPS = 100
+DEFAULT_GRASP_THRESHOLD = 0.7
+MIN_OBJECT_POINTS = 100
+DEFAULT_COLLISION_THRESHOLD_M = 0.005
+DEFAULT_NUM_COLLISION_SAMPLES = 2000
+DEFAULT_MAX_SCENE_POINTS = 8192
+
+def parse_args():
+    """Parse command line arguments for FastSAM and GraspGenX execution."""
+    parser = argparse.ArgumentParser(description="Run FastSAM and GraspGenX once on a RealSense frame.")
+    
+    # 1. Core Model & Scene Configuration
+    parser.add_argument("--scene-mode", choices=SCENE_MODES, default="bin", help="Scene filter before segmentation.")
+    parser.add_argument("--fastsam-model", default=FASTSAM_DEFAULT_MODEL, help="FastSAM model name or path.")
+    parser.add_argument("--gripper-name", default="robotiq_hande", help="Gripper asset name.")
+    parser.add_argument("--checkpoints", type=Path, default=None, help="Checkpoint root directory.")
+    parser.add_argument("--gen-pth", default=None, help="Generator checkpoint filename.")
+    parser.add_argument("--dis-pth", default=None, help="Discriminator checkpoint filename.")
+    parser.add_argument("--assets-dir", type=Path, default=Path(__file__).resolve().parent / "assets", help="Assets root path.")
+
+    # 2. Grasp Planner & Sampling Parameters
+    parser.add_argument("--planner", choices=("diffusion", "graspmoe"), default="graspmoe", help="GraspGenX planner.")
+    parser.add_argument("--grasp-threshold", type=float, default=DEFAULT_GRASP_THRESHOLD)
+    parser.add_argument("--num-grasps", type=int, default=DEFAULT_NUM_GRASPS)
+    parser.add_argument("--topk-num-grasps", type=int, default=-1)
+    parser.add_argument("--moe-num-yaws", type=int, default=36)
+    parser.add_argument("--moe-z-offsets-cm", default="-2,0")
+    parser.add_argument("--moe-outlier-threshold", type=float, default=0.014)
+    parser.add_argument("--moe-obb-mode", choices=("advanced", "pca"), default="advanced")
+    parser.add_argument("--moe-skip-obb-rule", choices=("auto", "never"), default="auto")
+    parser.add_argument("--moe-obb-density", choices=("sparse", "dense", "dense-topandside"), default="dense-topandside")
+    parser.add_argument("--moe-obb-position-spacing-cm", type=float, default=1.0)
+
+    # 3. Collision Filtering & Scene Point Limits
+    parser.add_argument("--collision-threshold", type=float, default=DEFAULT_COLLISION_THRESHOLD_M, help="Min gripper-to-scene distance (m).")
+    parser.add_argument("--num-collision-samples", type=int, default=DEFAULT_NUM_COLLISION_SAMPLES, help="Gripper surface sample count.")
+    parser.add_argument("--max-scene-points", type=int, default=DEFAULT_MAX_SCENE_POINTS, help="Max unfiltered scene points per check.")
+    parser.add_argument("--min-object-points", type=int, default=MIN_OBJECT_POINTS, help="Min valid depth points per object.")
+
+    # 4. Acceleration, Visualization & Execution Flags
+    parser.add_argument("--tensorrt", action="store_true", help="Enable TensorRT acceleration.")
+    parser.add_argument("--tensorrt-precision", choices=("fp32", "fp16"), default="fp32")
+    parser.add_argument("--viser-port", type=int, default=8080, help="Viser web server port.")
+    parser.add_argument("--max-visualized-grasps", type=int, default=50, help="Max top grasps to render per object.")
+    parser.add_argument("--no-visualization", action="store_true", help="Skip Viser server visualization.")
+    
+    return parser.parse_args()
+
+def depth_mask_to_point_cloud(depth_image, mask, intrinsics, depth_scale):
+    """Back-project masked aligned depth pixels into camera-frame XYZ points."""
+    depth_image = np.asarray(depth_image)
+    mask = np.asarray(mask, dtype=bool)
+    if depth_image.ndim != 2 or mask.shape != depth_image.shape:
+        raise ValueError("Depth image and mask must have matching 2D shapes.")
+    if depth_scale <= 0 or intrinsics.fx <= 0 or intrinsics.fy <= 0:
+        raise ValueError("Depth scale and camera focal lengths must be positive.")
+
+    valid_mask = mask & np.isfinite(depth_image) & (depth_image > 0)
+    rows, columns = np.nonzero(valid_mask)
+    z = depth_image[rows, columns].astype(np.float32) * depth_scale
+    x = (columns - intrinsics.ppx) * z / intrinsics.fx
+    y = (rows - intrinsics.ppy) * z / intrinsics.fy
+    return np.column_stack((x, y, z)).astype(np.float32)
+
+def transform_point_cloud(point_cloud, transform):
+    """Apply a homogeneous transform to an Nx3 point cloud."""
+    return (np.asarray(point_cloud) @ transform[:3, :3].T + transform[:3, 3]).astype(
+        np.float32
+    )
+
+
+#region Scene Filtering and Segmentation
+def filter_scene_frame(color_image, depth_image, intrinsics, depth_scale, scene_mode, scene_geometry=None):
+    """Apply the selected scene pre-filter before object segmentation."""
+    
+    # 1. Handle flat table workspace mode
+    if scene_mode == "table":
+        cropped_color, cropped_depth = remove_bottom_region(color_image, depth_image, BOTTOM_CROP_FRACTION)
+        return apply_table_filter(
+            cropped_color, cropped_depth, intrinsics, depth_scale,
+            table_plane=scene_geometry, ransac_thres=RANSAC_DISTANCE_THRESHOLD_M
+        )
+        
+    # 2. Handle structured bin workspace mode
+    if scene_mode == "bin":
+        f_color, f_depth, keep_mask, geom = detect_bin_walls(
+            color_image, depth_image, intrinsics, bin_geometry=scene_geometry
+        )
+        f_color, f_depth = remove_bottom_region(f_color, f_depth, BOTTOM_CROP_FRACTION)
+        keep_mask &= f_depth > 0
+        return f_color, f_depth, keep_mask, geom
+
+    raise ValueError(f"Unsupported scene mode: {scene_mode}")
+
+def camera_to_planner_transform(scene_mode, scene_geometry):
+    """Return a camera-to-Z-up transform anchored to the support surface."""
+    
+    # 1. Extract origin and vertical axis based on scene mode
+    if scene_mode == "table":
+        if not isinstance(scene_geometry, (tuple, list)) or len(scene_geometry) != 2:
+            raise ValueError("Table mode requires a fitted table plane.")
+        origin, z_axis = (np.asarray(v, dtype=np.float64) for v in scene_geometry)
+        
+    elif scene_mode == "bin":
+        if not isinstance(scene_geometry, dict) or not {"vertices_camera", "z_axis_camera"}.issubset(scene_geometry):
+            raise ValueError("Bin mode requires detected AprilTag pose and bin vertices.")
+        vertices = np.asarray(scene_geometry["vertices_camera"], dtype=np.float64)
+        if vertices.ndim != 2 or vertices.shape[0] < 8 or vertices.shape[1] != 3:
+            raise ValueError("Detected bin geometry must contain eight 3D vertices.")
+            
+        origin = vertices[4:8].mean(axis=0)  # Floor center
+        z_axis = np.asarray(scene_geometry["z_axis_camera"], dtype=np.float64)
+        if np.dot(z_axis, vertices[:4].mean(axis=0) - origin) < 0:
+            z_axis = -z_axis
+    else:
+        raise ValueError(f"Unsupported scene mode: {scene_mode}")
+
+    # 2. Validate geometry vectors
+    z_norm = np.linalg.norm(z_axis)
+    if origin.shape != (3,) or z_axis.shape != (3,) or not np.isfinite(origin).all() or z_norm < 1e-8:
+        raise ValueError("Support-surface geometry does not define a valid vertical axis.")
+    z_axis /= z_norm
+
+    # 3. Construct orthonormal basis (Gram-Schmidt orthogonalization)
+    x_axis = np.array([1.0, 0.0, 0.0]) - np.dot([1.0, 0.0, 0.0], z_axis) * z_axis
+    if np.linalg.norm(x_axis) < 1e-8:
+        x_axis = np.array([0.0, 1.0, 0.0]) - np.dot([0.0, 1.0, 0.0], z_axis) * z_axis
+    x_axis /= np.linalg.norm(x_axis)
+    y_axis = np.cross(z_axis, x_axis)
+    y_axis /= np.linalg.norm(y_axis)
+
+    # 4. Assemble the final 4x4 rigid transformation matrix
+    transform = np.eye(4, dtype=np.float64)
+    transform[:3, :3] = np.stack((x_axis, y_axis, z_axis))
+    transform[:3, 3] = -transform[:3, :3] @ origin
+    return transform
+
+def segment_frame_to_point_clouds(
+    model, color_image, filtered_depth, keep_mask, intrinsics, depth_scale, device, min_points
+):
+    """Run SAM and extract filtered 3D point clouds for valid objects."""
+    masks, confs = segment_valid_objects(
+        model, color_image, keep_mask, device,
+        min_seed_overlap=FASTSAM_MIN_SEED_OVERLAP,
+        imgsz=FASTSAM_IMAGE_SIZE, conf=FASTSAM_CONFIDENCE, iou=FASTSAM_IOU,
+    )
+
+    pcs, scores, accepted = [], [], []
+    for mask, conf in zip(masks, confs):
+        obj_mask = np.asarray(mask, dtype=bool) & keep_mask
+        pc = depth_mask_to_point_cloud(filtered_depth, obj_mask, intrinsics, depth_scale)
+        if len(pc) >= min_points:
+            pcs.append(pc)
+            scores.append(float(conf))
+            accepted.append(obj_mask)
+            
+    return pcs, scores, accepted
+
+#endregion
+
+#region Grasp Estimation
+def sample_bin_collision_points(scene_geometry, camera_to_planner, max_points):
+    """Sample modeled bin mesh faces in planner coordinates for collision checking."""
+    vertices = np.asarray(scene_geometry["vertices_camera"], dtype=np.float64)
+    faces = np.asarray(scene_geometry["faces"], dtype=np.int64)
+    
+    if vertices.ndim != 2 or vertices.shape[1] != 3 or faces.ndim != 2 or faces.shape[1] != 3 or len(faces) == 0:
+        raise ValueError("Detected bin mesh must contain valid triangle faces.")
+    if max_points < len(faces):
+        raise ValueError("--max-scene-points must be at least the number of bin mesh faces.")
+
+    triangles = vertices[faces]
+    areas = np.linalg.norm(np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0]), axis=1) * 0.5
+    if not np.isfinite(areas).all() or np.any(areas <= 0):
+        raise ValueError("Detected bin mesh contains non-degenerate triangle faces.")
+
+    # Proportionally allocate sample points across mesh faces based on area
+    point_count = min(max_points, max(len(faces), min(4096, max_points // 2)))
+    proportional_counts = (point_count - len(faces)) * areas / areas.sum()
+    face_counts = np.floor(proportional_counts).astype(np.int64)
+    
+    remainder = (point_count - len(faces)) - int(face_counts.sum())
+    if remainder:
+        face_counts[np.argsort(proportional_counts - face_counts)[-remainder:]] += 1
+
+    points = [triangles.mean(axis=1)]
+    for triangle, count in zip(triangles, face_counts):
+        if count == 0: continue
+        r = np.random.random((count, 2))
+        root = np.sqrt(r[:, 0])
+        weights = np.column_stack((1.0 - root, root * (1.0 - r[:, 1]), root * r[:, 1]))
+        points.append(weights @ triangle)
+
+    return transform_point_cloud(np.concatenate(points, axis=0), camera_to_planner)
+
+def transform_poses(poses, transform):
+    """Apply a homogeneous transform to a batch of 4x4 poses."""
+    return np.einsum("ij,kjl->kil", transform, poses)
+
+def transform_obb(obb, transform):
+    """Apply a homogeneous transform to an OBB while retaining extents."""
+    if obb is None: return None
+    return {**obb, "center": transform[:3, :3] @ obb["center"] + transform[:3, 3], "R": transform[:3, :3] @ obb["R"]}
+
+def create_grasp_sampler(args):
+    """Load GraspGenX checkpoints, assets, and gripper configuration."""
+    ckpt_root = args.checkpoints or get_checkpoints_version_dir()
+    assets_dir = args.assets_dir or Path(__file__).resolve().parent / "assets"
+    
+    model_cfg = load_model_cfg(str(ckpt_root / "gen"), str(ckpt_root / "dis"), args.gen_pth, args.dis_pth)
+    print(f"Loading gripper: {args.gripper_name}")
+    return GraspGenXSampler(model_cfg, args.gripper_name, assets_dir=str(assets_dir), use_tensorrt=args.tensorrt, tensorrt_precision=args.tensorrt_precision)
+
+def run_grasp_estimation(object_point_clouds, object_masks, unfiltered_depth, intrinsics, depth_scale, camera_to_planner, grasp_sampler, args, scene_geometry=None):
+    """Run GraspGenX on segmented object point clouds and perform collision-free filtering."""
+    if not object_point_clouds:
+        print("No segmented objects had enough valid depth points.")
+        return []
+
+    # 1. Run grasp planner on transformed object point clouds
+    results = run_planner_on_batch(
+        [transform_point_cloud(pc, camera_to_planner) for pc in object_point_clouds],
+        grasp_sampler, planner=args.planner, grasp_threshold=args.grasp_threshold,
+        num_grasps=args.num_grasps, topk_num_grasps=args.topk_num_grasps,
+        moe_num_yaws=args.moe_num_yaws, moe_z_offsets_cm=tuple(float(v) for v in args.moe_z_offsets_cm.split(",")),
+        moe_outlier_threshold=args.moe_outlier_threshold, moe_obb_mode=args.moe_obb_mode,
+        moe_skip_obb_rule=args.moe_skip_obb_rule, moe_obb_density=args.moe_obb_density,
+        moe_obb_position_spacing_cm=args.moe_obb_position_spacing_cm,
+    )
+
+    # 2. Prepare gripper collision surface and static scene/bin points
+    gripper = grasp_sampler.get_gripper_info()
+    sampled_surface, _ = trimesh.sample.sample_surface(gripper.collision_mesh, args.num_collision_samples)
+    gripper_surface_points = np.asarray(sampled_surface, dtype=np.float32)
+    unfiltered_valid_mask = np.isfinite(unfiltered_depth) & (unfiltered_depth > 0)
+    
+    bin_collision_points = sample_bin_collision_points(scene_geometry, camera_to_planner, args.max_scene_points
+                                                       ) if isinstance(scene_geometry, dict) else np.empty((0, 3), dtype=np.float32)
+
+    # 3. Evaluate collisions per object and transform valid grasps back to camera frame
+    for idx, ((grasps, scores, tags, obb), point_cloud, mask) in enumerate(zip(results, object_point_clouds, object_masks)):
+        collision_scene = depth_mask_to_point_cloud(unfiltered_depth, unfiltered_valid_mask & ~mask, intrinsics, depth_scale)
+        collision_scene = transform_point_cloud(collision_scene, camera_to_planner)
+        
+        scene_budget = args.max_scene_points - len(bin_collision_points)
+        if len(collision_scene) > scene_budget:
+            collision_scene = collision_scene[np.random.choice(len(collision_scene), scene_budget, replace=False)]
+        collision_scene = np.concatenate((collision_scene, bin_collision_points), axis=0)
+
+        print(f"Collision scene: {len(collision_scene)} points ({len(bin_collision_points)} synthetic bin points).")
+        
+        collision_free = filter_colliding_grasps(
+            scene_pc=collision_scene, grasp_poses=grasps,
+            collision_threshold=args.collision_threshold, gripper_surface_points=gripper_surface_points
+        )
+        
+        grasps, scores = grasps[collision_free], scores[collision_free]
+        tags = [t for t, keep in zip(tags, collision_free) if keep]
+        
+        camera_from_planner = np.linalg.inv(camera_to_planner)
+        results[idx] = (transform_poses(grasps, camera_from_planner), scores, tags, transform_obb(obb, camera_from_planner))
+
+        print(f"Object {idx}: {len(point_cloud)} points | Collision-free grasps: {len(grasps)} (threshold={args.collision_threshold:.3f}m)")
+        if len(grasps) > 0:
+            best_idx = int(np.argmax(scores))
+            print(f"  Best confidence: {scores[best_idx]:.4f}\n  Best grasp pose (camera frame):\n{np.array2string(grasps[best_idx], precision=4, suppress_small=True)}")
+
+    return results
+
+#endregion
+
+def visualize_frame_and_grasps(
+    vis,
+    color_image,
+    unfiltered_depth,
+    intrinsics,
+    depth_scale,
+    camera_to_planner,
+    object_point_clouds,
+    grasp_results,
+    gripper,
+    max_visualized_grasps=50,
+    scene_geometry=None,
+):
+    """Render the scene, synthetic bin, segmented clouds, and grasps."""
+    valid_scene_mask = np.isfinite(unfiltered_depth) & (unfiltered_depth > 0)
+    scene_pc = depth_mask_to_point_cloud(
+        unfiltered_depth, valid_scene_mask, intrinsics, depth_scale
+    )
+    scene_rgb = np.asarray(color_image)[valid_scene_mask][:, ::-1]
+    visualize_pointcloud(
+        vis,
+        "scene/unfiltered",
+        scene_pc,
+        scene_rgb,
+        transform=camera_to_planner,
+        size=0.0025,
+    )
+
+    if isinstance(scene_geometry, dict):
+        bin_mesh = trimesh.Trimesh(
+            vertices=np.asarray(scene_geometry["vertices_camera"]),
+            faces=np.asarray(scene_geometry["faces"]),
+            process=False,
+        )
+        visualize_mesh(
+            vis,
+            "scene/synthetic_bin",
+            bin_mesh,
+            color=[40, 170, 255],
+            transform=camera_to_planner,
+        )
+
+    object_colors = (
+        [255, 80, 80],
+        [80, 220, 100],
+        [80, 140, 255],
+        [255, 200, 60],
+        [200, 100, 255],
+        [60, 220, 220],
+    )
+    for object_index, (object_pc, result) in enumerate(
+        zip(object_point_clouds, grasp_results)
+    ):
+        grasps, scores, _, obb = result
+        prefix = f"objects/{object_index}"
+        visualize_pointcloud(
+            vis,
+            f"{prefix}/point_cloud",
+            object_pc,
+            object_colors[object_index % len(object_colors)],
+            transform=camera_to_planner,
+            size=0.004,
+        )
+        if obb is not None:
+            obb_transform = np.eye(4)
+            obb_transform[:3, :3] = obb["R"]
+            obb_transform[:3, 3] = obb["center"]
+            obb_transform = camera_to_planner @ obb_transform
+            visualize_bbox(
+                vis,
+                f"{prefix}/obb",
+                2.0 * obb["half_extent"],
+                T=obb_transform,
+                color=[255, 130, 0],
+            )
+        if len(grasps) == 0:
+            continue
+
+        scores = np.asarray(scores)
+        order = np.argsort(np.nan_to_num(scores, nan=-np.inf))[::-1]
+        order = order[:max_visualized_grasps]
+        score_colors = get_color_from_score(scores, use_255_scale=True)
+        for rank, grasp_index in enumerate(order):
+            visualize_x_grasp(
+                vis,
+                f"{prefix}/grasps/{rank:03d}",
+                camera_to_planner @ grasps[grasp_index],
+                color=(
+                    [0, 100, 255] if rank == 0 else score_colors[grasp_index].tolist()
+                ),
+                gripper_info=gripper,
+                linewidth=4.0 if rank == 0 else 1.5,
+            )
+
+
+def main(args=None):
+    args = parse_args() if args is None else args
+    
+    # 1. Validate configuration arguments
+    if args.num_grasps < 1 or args.min_object_points < 1 or args.num_collision_samples < 1 or args.max_scene_points < 1:
+        raise ValueError("Grasp, object point, and sample count parameters must be positive integers.")
+    if args.collision_threshold < 0:
+        raise ValueError("--collision-threshold must be nonnegative.")
+
+    # 2. Initialize models and device
+    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    print(f"FastSAM device: {device}")
+    sam_model, grasp_sampler = FastSAM(args.fastsam_model), create_grasp_sampler(args)
+
+    # 3. Configure RealSense pipeline & filters
+    t_filter, h_filter = rs.temporal_filter(), rs.hole_filling_filter()
+    t_filter.set_option(rs.option.filter_smooth_alpha, 0.4)
+    t_filter.set_option(rs.option.filter_smooth_delta, 20.0)
+    h_filter.set_option(rs.option.holes_fill, 2)
+
+    pipeline, config = rs.pipeline(), rs.config()
+    config.enable_stream(rs.stream.depth, 1280, 720, rs.format.z16, 15)
+    config.enable_stream(rs.stream.color, 1280, 720, rs.format.bgr8, 15)
+
+    # 4. Stream capture, alignment, and warmup
+    profile = pipeline.start(config)
+    depth_scale = profile.get_device().first_depth_sensor().get_depth_scale()
+    align = rs.align(rs.stream.color)
+    try:
+        for _ in range(30):
+            df = align.process(pipeline.wait_for_frames()).get_depth_frame()
+            if df: h_filter.process(t_filter.process(df))
+
+        frames = align.process(pipeline.wait_for_frames())
+        d_frame, c_frame = frames.get_depth_frame(), frames.get_color_frame()
+        if not d_frame or not c_frame:
+            raise RuntimeError("RealSense camera failed to return a complete frame.")
+        
+        color_image = np.asanyarray(c_frame.get_data())
+        depth_image = np.asanyarray(h_filter.process(t_filter.process(d_frame)).get_data())
+        intrinsics = c_frame.get_profile().as_video_stream_profile().get_intrinsics()
+    finally:
+        pipeline.stop()
+
+    # 5. Scene filtering and object segmentation
+    filtered_color, filtered_depth, keep_mask, scene_geometry = filter_scene_frame(
+        color_image, depth_image, intrinsics, depth_scale, args.scene_mode
+    )
+    cam_to_planner = camera_to_planner_transform(args.scene_mode, scene_geometry)
+    
+    obj_pcs, _, obj_masks = segment_frame_to_point_clouds(
+        sam_model, color_image, filtered_depth, keep_mask, intrinsics, depth_scale, device, args.min_object_points
+    )
+    print(f"Segmented {len(obj_pcs)} object(s) in this frame.")
+
+    # 6. Grasp estimation pipeline execution
+    grasp_results = run_grasp_estimation(
+        obj_pcs, obj_masks, depth_image, intrinsics, depth_scale, cam_to_planner, grasp_sampler, args,
+        scene_geometry=scene_geometry if args.scene_mode == "bin" else None
+    )
+
+    # 7. Optional Viser visualization server loop
+    if not args.no_visualization:
+        if not (1 <= args.viser_port <= 65535) or args.max_visualized_grasps < 1:
+            raise ValueError("Invalid viser port or max-visualized-grasps setting.")
+        
+        vis = create_visualizer(port=args.viser_port)
+        visualize_frame_and_grasps(
+            vis, color_image, depth_image, intrinsics, depth_scale, cam_to_planner,
+            obj_pcs, grasp_results, grasp_sampler.get_gripper_info(), args.max_visualized_grasps,
+            scene_geometry=scene_geometry if args.scene_mode == "bin" else None
+        )
+        print("Press Ctrl+C to stop the Viser server.")
+        try:
+            while True: time.sleep(1)
+        except KeyboardInterrupt: pass
+
+    return grasp_results
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,43 @@
+# Bin Library Configuration for Robot Grasping Pipeline
+# All dimensions are in meters, angles in degrees.
+# Origin is at the AprilTag on the top-right rim corner
+# Bin expands from (0, Length) in X, (0, Width) in Y and from z=0 to z=-Height.
+# Default bin frame is rotated +90 degrees about Z relative to the AprilTag.
+
+tag_size_m: 0.06
+bins:
+  - tag_id: 0
+    name: "LiU Blue"
+    dimensions:
+      length: 0.30       # X-axis length
+      width: 0.20        # Y-axis width
+      height: 0.17      # Z-axis depth
+    parameters:
+      taper_angle: 3.0   # Standard wall taper
+      cutout: true       # Has a lowered front wall?
+      cutout_height: 0.12 # Z-level where cutout shelf sits
+      taper2: 0.09       # Taper angle specifically for the cutout wall
+
+  - tag_id: 2
+    name: "LiU White"
+    dimensions:
+      length: 0.22
+      width: 0.16
+      height: 0.15
+    parameters:
+      taper_angle: 4.0
+      cutout: true     # Full walls all around
+      cutout_height: 0.09
+      taper2: 4.0
+
+  - tag_id: 4
+    name: "Husqvarna"
+    dimensions:
+      length: 0.32
+      width: 0.23
+      height: 0.195
+    parameters:
+      taper_angle: 5.0
+      cutout: false     # Full walls all around
+      cutout_height: 0.09
+      taper2: 4.0

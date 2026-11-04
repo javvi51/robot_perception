@@ -78,6 +78,8 @@ conda / venv on Python 3.10 or 3.11.
 | Command | Adds |
 |---------|------|
 | `uv sync --extra serve` | ZMQ client-server (`pyzmq`, `msgpack`, `msgpack-numpy`) |
+| `uv sync --extra realsense` | RealSense Python bindings (`pyrealsense2`; install the native SDK on the host separately) |
+| `uv sync --extra realsense --extra fastsam --no-install-package opencv-python` | RealSense bindings and Ultralytics FastSAM support for the camera demo |
 | `uv sync --extra tensorrt` | TensorRT acceleration for the diffusion denoiser |
 | `uv sync --extra end2end` | cuRobo + Newton/MuJoCo + CoACD + USD + fcl (pick-and-place) |
 | `uv sync --extra dev` | `black`, `isort`, `flake8` |
