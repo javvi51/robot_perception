@@ -46,6 +46,8 @@ dependencies = [
     "diffusers==0.11.1",
     "timm==1.0.15",
     "huggingface-hub==0.25.2",
+    "onnx",
+    "onnxruntime-gpu",
     "PyOpenGL==3.1.5",
     "addict",
     "yapf==0.40.1",
@@ -127,10 +129,11 @@ name = "jetson-cu126"
 url = "https://pypi.jetson-ai-lab.io/jp6/cu126"
 explicit = true
 
-# Force UV to fetch torch and torchvision ONLY from the Jetson index
+# Force UV to fetch torch, torchvision, and onnxruntime-gpu ONLY from the Jetson index
 [tool.uv.sources]
 torch = { index = "jetson-cu126" }
 torchvision = { index = "jetson-cu126" }
+onnxruntime-gpu = { index = "jetson-cu126" }
 
 [tool.uv.extra-build-dependencies]
 sharedarray = ["setuptools>=45,<78"]

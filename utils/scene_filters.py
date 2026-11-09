@@ -330,3 +330,108 @@ def cluster_object_masks(masks, confidences, iou_threshold=0.5,
     return list(clusters.values()), list(cluster_confidences.values())
 
 # endregion
+
+# region Fast-FoundationStereo
+
+FFS_HF_REPO_ID = "nvidia/c-fast-foundationstereo"
+FFS_HF_ONNX_FILENAME = "onnx/c_fast_foundationstereo_bp2_dynbatch_480x736.onnx"
+FFS_MODEL_HEIGHT = 480
+FFS_MODEL_WIDTH = 736
+_IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3, 1, 1)
+_IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 3, 1, 1)
+
+
+def download_ffs_model(repo_id=FFS_HF_REPO_ID, filename=FFS_HF_ONNX_FILENAME):
+    """Download the Fast-FoundationStereo ONNX model from Hugging Face and verify it."""
+    import onnx
+    from huggingface_hub import hf_hub_download
+
+    onnx_path = Path(hf_hub_download(repo_id=repo_id, filename=filename))
+    onnx.checker.check_model(onnx.load(str(onnx_path), load_external_data=False))
+    print(f"Fast-FoundationStereo model: {onnx_path}")
+    return onnx_path
+
+
+class FastFoundationStereo:
+    """Fast-FoundationStereo ONNX model run with ONNX Runtime (CUDA if available).
+
+    Call with two NCHW tensors from ``preprocess_stereo_image`` to get a
+    (480, 736) disparity map in model pixels.
+    """
+
+    def __init__(self, onnx_path=None, warmup=True):
+        import onnxruntime as ort
+
+        onnx_path = onnx_path or download_ffs_model()
+        ort.set_default_logger_severity(3)
+        providers = []
+        if "CUDAExecutionProvider" in ort.get_available_providers():
+            providers.append((
+                "CUDAExecutionProvider",
+                {"cudnn_conv_algo_search": "HEURISTIC", "arena_extend_strategy": "kSameAsRequested"},
+            ))
+        else:
+            print("WARNING: CUDAExecutionProvider not available, running FFS on CPU.")
+        providers.append("CPUExecutionProvider")
+
+        sess_options = ort.SessionOptions()
+        sess_options.log_severity_level = 3
+        self.session = ort.InferenceSession(str(onnx_path), sess_options=sess_options, providers=providers)
+        inputs = self.session.get_inputs()
+        self.left_name, self.right_name = inputs[0].name, inputs[1].name
+        self.output_name = self.session.get_outputs()[0].name
+        if warmup:
+            self.warmup()
+
+    def __call__(self, left_tensor, right_tensor):
+        out = self.session.run(
+            [self.output_name], {self.left_name: left_tensor, self.right_name: right_tensor}
+        )
+        return np.squeeze(out[0]).astype(np.float32)
+
+    def warmup(self):
+        """Run one dummy inference so the first real frame is not slowed by CUDA setup."""
+        dummy = np.zeros((1, 3, FFS_MODEL_HEIGHT, FFS_MODEL_WIDTH), dtype=np.float32)
+        self(dummy, dummy)
+
+
+def preprocess_stereo_image(image):
+    """Resize an 8-bit IR (or BGR) image to the FFS input size and return a normalized NCHW tensor."""
+    resized = cv2.resize(image, (FFS_MODEL_WIDTH, FFS_MODEL_HEIGHT), interpolation=cv2.INTER_LINEAR)
+    if resized.ndim == 2:
+        rgb = np.repeat(resized[:, :, None], 3, axis=2)
+    else:
+        rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+    tensor = rgb.transpose(2, 0, 1)[None, ...].astype(np.float32) / 255.0
+    tensor = (tensor - _IMAGENET_MEAN) / _IMAGENET_STD
+    return np.ascontiguousarray(tensor, dtype=np.float32)
+
+
+def disparity_to_depth(disparity, width, height, fx, baseline_m, min_disparity=0.5):
+    """Resize model disparity to the camera resolution and convert it to metric depth (m)."""
+    disp = cv2.resize(disparity, (width, height), interpolation=cv2.INTER_LINEAR)
+    # Disparity is measured in model pixels; rescale horizontally to camera pixels.
+    disp *= float(width) / float(FFS_MODEL_WIDTH)
+    valid = np.isfinite(disp) & (disp >= min_disparity)
+    depth_m = np.zeros_like(disp, dtype=np.float32)
+    depth_m[valid] = (fx * baseline_m) / disp[valid]
+    return depth_m
+
+
+def ffs_depth_from_stereo(model, left_image, right_image, intrinsics, baseline_m):
+    """Predict a metric depth image (m) in the left camera frame from a rectified stereo pair."""
+    disparity = model(preprocess_stereo_image(left_image), preprocess_stereo_image(right_image))
+    return disparity_to_depth(disparity, intrinsics.width, intrinsics.height, intrinsics.fx, baseline_m)
+
+
+def ffs_point_cloud(model, left_image, right_image, intrinsics, baseline_m):
+    """Fast-FoundationStereo point cloud in the left camera frame.
+
+    Returns (points (N, 3), rows, columns, depth_m) where rows/columns index the
+    left image pixels of each point.
+    """
+    depth_m = ffs_depth_from_stereo(model, left_image, right_image, intrinsics, baseline_m)
+    points, rows, columns, _ = depth_to_point_cloud(depth_m, intrinsics, depth_scale=1.0)
+    return points, rows, columns, depth_m
+
+# endregion
