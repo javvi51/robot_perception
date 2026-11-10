@@ -39,6 +39,7 @@ dependencies = [
     "webdataset",
     "scikit-learn",
     "scipy",
+    "pyzmq",
     "tensorboard",
     "trimesh==4.5.3",
     "transformers",
