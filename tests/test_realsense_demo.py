@@ -251,6 +251,7 @@ def test_visualize_frame_and_grasps_renders_camera_clouds_and_ranked_grasps(
     intrinsics = SimpleNamespace(fx=100.0, fy=100.0, ppx=0.0, ppy=0.0)
     object_pc = np.array([[0.0, 0.0, 1.0]], dtype=np.float32)
     grasp_poses = np.stack([np.eye(4), np.eye(4) * 2])
+    rejected_poses = np.stack([np.eye(4) * 3])
 
     realsense_demo.visualize_frame_and_grasps(
         object(),
@@ -260,7 +261,7 @@ def test_visualize_frame_and_grasps_renders_camera_clouds_and_ranked_grasps(
         0.001,
         np.eye(4),
         [object_pc],
-        [(grasp_poses, np.array([0.2, 0.9]), ["diff", "diff"], None)],
+        [(grasp_poses, np.array([0.2, 0.9]), ["diff", "diff"], None, rejected_poses, np.array([0.85]))],
         object(),
         max_visualized_grasps=2,
         bin_collision_points=np.array(
@@ -287,9 +288,12 @@ def test_visualize_frame_and_grasps_renders_camera_clouds_and_ranked_grasps(
     assert [name for name, _, _ in grasps] == [
         "objects/0/grasps/000",
         "objects/0/grasps/001",
+        "objects/0/rejected_grasps/000",
     ]
     np.testing.assert_array_equal(grasps[0][1], grasp_poses[1])
     assert grasps[0][2] == [0, 100, 255]
+    np.testing.assert_array_equal(grasps[2][1], rejected_poses[0])
+    assert grasps[2][2] == [255, 0, 0]
 
 
 def test_run_grasp_estimation_checks_collisions_against_filtered_scene_and_bin_points(monkeypatch):
@@ -476,6 +480,9 @@ def test_perception_service_bin_picking_dispatches_and_returns_top_object_grasps
         num_bin_points=8,
     )
     service = perception.PerceptionService(args)
+    camera_to_tcp = np.eye(4, dtype=np.float64)
+    camera_to_tcp[:3, 3] = [0.1, -0.2, 0.3]
+    service.camera_to_tcp = camera_to_tcp
     monkeypatch.setattr(service, "load_models", lambda: None)
 
     color = np.zeros((4, 4, 3), dtype=np.uint8)
@@ -487,15 +494,35 @@ def test_perception_service_bin_picking_dispatches_and_returns_top_object_grasps
         lambda: (color, depth, intrinsics, 1.0),
     )
 
+    vertices_camera = np.array(
+        [
+            [0.0, 0.0, 0.5],
+            [0.4, 0.0, 0.5],
+            [0.4, 0.2, 0.5],
+            [0.0, 0.2, 0.5],
+            [0.0, 0.0, 0.7],
+            [0.4, 0.0, 0.7],
+            [0.4, 0.2, 0.7],
+            [0.0, 0.2, 0.7],
+        ],
+        dtype=np.float64,
+    )
     scene_geometry = {
-        "vertices_camera": np.zeros((8, 3), dtype=np.float64),
+        "tag_id": 2,
+        "bin_name": "Husqvarna",
+        "part": "part_b",
+        "vertices_camera": vertices_camera,
         "faces": np.array([[0, 1, 2]]),
-        "z_axis_camera": np.array([0.0, 0.0, 1.0]),
+        "z_axis_camera": np.array([0.0, 0.0, -1.0]),
     }
+    filter_calls = []
     monkeypatch.setattr(
         perception,
         "filter_scene_frame",
-        lambda *a, **kw: (color, depth, np.ones((4, 4), dtype=bool), scene_geometry),
+        lambda *a, **kw: (
+            filter_calls.append(kw.get("part_name"))
+            or (color, depth, np.ones((4, 4), dtype=bool), scene_geometry)
+        ),
     )
     monkeypatch.setattr(perception, "camera_to_planner_transform", lambda *a, **kw: np.eye(4))
     monkeypatch.setattr(
@@ -514,7 +541,8 @@ def test_perception_service_bin_picking_dispatches_and_returns_top_object_grasps
     )
 
     pose_low = np.eye(4, dtype=np.float32)
-    pose_high = np.eye(4, dtype=np.float32) * 2.0
+    pose_high = np.eye(4, dtype=np.float32)
+    pose_high[:3, 3] = [1.0, 2.0, 3.0]
     monkeypatch.setattr(
         perception,
         "run_grasp_estimation",
@@ -524,15 +552,218 @@ def test_perception_service_bin_picking_dispatches_and_returns_top_object_grasps
         ],
     )
 
-    response = service.handle_request({"service": "bin-picking"})
+    response = service.handle_request({"service": "bin-picking", "part": "part_b"})
 
+    assert filter_calls == ["part_b"]
     assert response["status"] == "ok"
     assert response["service"] == "bin-picking"
     assert response["scene_mode"] == "bin"
+    assert response["frame"] == "tcp"
+    assert response["part"] == "part_b"
+    assert response["tag_id"] == 2
+    assert response["bin_name"] == "Husqvarna"
     assert response["selected_object_index"] == 0
     assert response["selected_object_fastsam_score"] == pytest.approx(0.92)
     assert response["num_grasps"] == 2
     assert response["best_grasp_score"] == pytest.approx(0.95)
-    np.testing.assert_allclose(response["best_grasp_pose_camera"], pose_high)
+    np.testing.assert_allclose(response["best_grasp_pose"], camera_to_tcp @ pose_high)
+    np.testing.assert_allclose(response["best_grasp_xyzrxryrz"][:3], [1.1, 1.8, 3.3], atol=1e-6)
+    # Bottom plane center in camera is [0.2, 0.1, 0.7] -> in TCP is [0.3, -0.1, 1.0]
+    np.testing.assert_allclose(response["bin_center_xyzrxryrz"][:3], [0.3, -0.1, 1.0], atol=1e-6)
+    bin_R_tcp = np.asarray(response["bin_center_pose"])[:3, :3]
+    np.testing.assert_allclose(bin_R_tcp, np.diag([1.0, -1.0, -1.0]), atol=1e-6)
+
+
+def test_align_depth_to_color_reprojects_ir_depth_into_color_camera_frame():
+    from utils.scene_filters import align_depth_to_color
+
+    src_intr = SimpleNamespace(width=3, height=3, fx=1.0, fy=1.0, ppx=1.0, ppy=1.0)
+    dst_intr = SimpleNamespace(width=3, height=3, fx=1.0, fy=1.0, ppx=1.0, ppy=1.0)
+    extr = SimpleNamespace(
+        rotation=np.eye(3, dtype=np.float32).ravel().tolist(),
+        translation=[1.0, 0.0, 0.25],
+    )
+    ir_depth = np.zeros((3, 3), dtype=np.float32)
+    ir_depth[1, 0] = 1.0  # x = -1, y = 0, z = 1 in IR frame -> x = 0, y = 0, z = 1.25 in color frame
+
+    aligned = align_depth_to_color(ir_depth, src_intr, dst_intr, extr)
+
+    assert aligned.shape == (3, 3)
+    assert aligned[1, 1] == pytest.approx(1.25)
+    assert np.count_nonzero(aligned) == 1
+
+
+def test_run_grasp_estimation_applies_gripper_tool_tcp_transform(monkeypatch):
+    base_grasp = np.eye(4, dtype=np.float32)
+    base_grasp[:3, 3] = [0.0, 0.0, 0.57]
+    tool_tcp = np.eye(4, dtype=np.float32)
+    tool_tcp[2, 3] = 0.133  # fingertip offset along local +Z
+    gripper = SimpleNamespace(collision_mesh=object(), tool_tcp_transform=tool_tcp)
+    args = SimpleNamespace(
+        planner="graspmoe",
+        grasp_threshold=0.7,
+        num_grasps=1,
+        topk_num_grasps=-1,
+        moe_num_yaws=36,
+        moe_z_offsets_cm="-2,0",
+        moe_outlier_threshold=0.014,
+        moe_obb_mode="advanced",
+        moe_skip_obb_rule="auto",
+        moe_obb_density="dense-topandside",
+        moe_obb_position_spacing_cm=1.0,
+        num_collision_samples=10,
+        max_scene_points=100,
+        collision_threshold=0.02,
+    )
+
+    monkeypatch.setattr(
+        realsense_demo,
+        "run_planner_on_batch",
+        lambda *a, **kw: [(base_grasp[None, ...].copy(), np.array([0.9], dtype=np.float32), ["obb"], None)],
+    )
+    monkeypatch.setattr(realsense_demo, "filter_colliding_grasps", lambda **kw: np.array([True]))
+    monkeypatch.setattr(
+        realsense_demo.trimesh.sample,
+        "sample_surface",
+        lambda mesh, count: (np.zeros((count, 3)), None),
+    )
+
+    filtered_depth = np.array([[1000, 2000], [3000, 0]], dtype=np.uint16)
+    object_mask = np.array([[True, False], [False, False]])
+    intrinsics = SimpleNamespace(fx=100.0, fy=100.0, ppx=0.0, ppy=0.0)
+
+    results = realsense_demo.run_grasp_estimation(
+        [np.array([[0.0, 0.0, 0.70]], dtype=np.float32)],
+        [object_mask],
+        filtered_depth,
+        intrinsics,
+        0.001,
+        np.eye(4),
+        SimpleNamespace(get_gripper_info=lambda: gripper),
+        args,
+    )
+
+    np.testing.assert_allclose(results[0][0][0, :3, 3], [0.0, 0.0, 0.703], atol=1e-6)
+
+
+def test_detect_bin_walls_selects_tag_matching_requested_part(monkeypatch):
+    import utils.scene_filters as scene_filters
+
+    color = np.zeros((10, 10, 3), dtype=np.uint8)
+    depth = np.ones((10, 10), dtype=np.float32)
+    intrinsics = SimpleNamespace(fx=100.0, fy=100.0, ppx=5.0, ppy=5.0, coeffs=[0.0] * 5)
+
+    # Tag 0 has a larger contour area (part_a), Tag 2 has a smaller contour area (part_b)
+    fake_tags = [
+        {
+            "id": 0,
+            "rvec": np.zeros((3, 1), dtype=np.float64),
+            "tvec": np.array([[0.0], [0.0], [1.0]], dtype=np.float64),
+            "corners": np.array([[0, 0], [8, 0], [8, 8], [0, 8]], dtype=np.float32),
+        },
+        {
+            "id": 2,
+            "rvec": np.zeros((3, 1), dtype=np.float64),
+            "tvec": np.array([[0.1], [0.0], [1.0]], dtype=np.float64),
+            "corners": np.array([[0, 0], [2, 0], [2, 2], [0, 2]], dtype=np.float32),
+        },
+    ]
+    monkeypatch.setattr(scene_filters, "detect_apriltag_poses", lambda *a, **kw: fake_tags)
+
+    _, _, _, geom = scene_filters.detect_bin_walls(color, depth, intrinsics, part_name="part_b")
+
+    assert geom["tag_detected"] is True
+    assert geom["tag_id"] == 2
+    assert geom["part"] == "part_b"
+    assert geom["bin_name"] == "Husqvarna"
+
+
+def test_detect_bin_latch_pose_selects_odd_side_tag_for_part_and_applies_offset(monkeypatch):
+    import utils.scene_filters as scene_filters
+
+    color = np.zeros((10, 10, 3), dtype=np.uint8)
+    intrinsics = SimpleNamespace(fx=100.0, fy=100.0, ppx=5.0, ppy=5.0, coeffs=[0.0] * 5)
+
+    # Side tag 1 (part_a) and side tag 3 (part_b)
+    fake_tags = [
+        {
+            "id": 1,
+            "rvec": np.zeros((3, 1), dtype=np.float64),
+            "tvec": np.array([[0.0], [0.0], [0.6]], dtype=np.float64),
+            "corners": np.array([[0, 0], [8, 0], [8, 8], [0, 8]], dtype=np.float32),
+        },
+        {
+            "id": 3,
+            "rvec": np.zeros((3, 1), dtype=np.float64),
+            "tvec": np.array([[0.1], [-0.05], [0.5]], dtype=np.float64),
+            "corners": np.array([[0, 0], [4, 0], [4, 4], [0, 4]], dtype=np.float32),
+        },
+    ]
+    monkeypatch.setattr(scene_filters, "detect_apriltag_poses", lambda *a, **kw: fake_tags)
+
+    info = scene_filters.detect_bin_latch_pose(color, intrinsics, part_name="part_b")
+
+    assert info is not None
+    assert info["tag_id"] == 2
+    assert info["side_tag_id"] == 3
+    assert info["part"] == "part_b"
+    assert info["bin_name"] == "Husqvarna"
+    # With identity tag rotation, latch_offset_in_tag_m = [0, 0.049, 0.004] shifts Y by +0.049, Z by +0.004
+    np.testing.assert_allclose(info["latch_pose_camera"][:3, 3], [0.1, -0.001, 0.504], atol=1e-6)
+    # Approach (+Z_latch) points strictly perpendicular into the tag (-Z_tag = [0, 0, -1])
+    np.testing.assert_allclose(info["latch_pose_camera"][:3, :3], np.diag([-1.0, 1.0, -1.0]), atol=1e-6)
+    assert info["bin_mask"].shape == (10, 10)
+    assert info["vertices_camera"].shape[1] == 3
+
+
+def test_perception_service_pull_bin_returns_tcp_latch_pose(monkeypatch):
+    from unittest.mock import MagicMock
+
+    monkeypatch.setitem(sys.modules, "zmq", MagicMock())
+    import utils.perception as perception
+
+    args = SimpleNamespace(extrinsics=None)
+    service = perception.PerceptionService(args)
+    camera_to_tcp = np.eye(4, dtype=np.float64)
+    camera_to_tcp[:3, 3] = [0.1, -0.2, 0.3]
+    service.camera_to_tcp = camera_to_tcp
+
+    color = np.zeros((4, 4, 3), dtype=np.uint8)
+    intrinsics = SimpleNamespace(fx=100.0, fy=100.0, ppx=2.0, ppy=2.0)
+    monkeypatch.setattr(service, "capture_color_frame", lambda: (color, intrinsics))
+
+    latch_pose_cam = np.eye(4, dtype=np.float64)
+    latch_pose_cam[:3, 3] = [0.05, 0.08, 0.50]
+    tag_pose_cam = np.eye(4, dtype=np.float64)
+    tag_pose_cam[:3, 3] = [0.05, 0.0, 0.50]
+
+    monkeypatch.setattr(
+        perception,
+        "detect_bin_latch_pose",
+        lambda c, intr, part_name=None: {
+            "tag_id": 0,
+            "side_tag_id": 1,
+            "bin_name": "KLT standard",
+            "part": part_name,
+            "latch_pose_camera": latch_pose_cam,
+            "tag_pose_camera": tag_pose_cam,
+        },
+    )
+
+    response = service.handle_request({"action": "pull_bin", "part": "part_a"})
+
+    assert response["status"] == "ok"
+    assert response["service"] == "pull_bin"
+    assert response["frame"] == "tcp"
+    assert response["part"] == "part_a"
+    assert response["tag_id"] == 0
+    assert response["side_tag_id"] == 1
+    assert response["bin_name"] == "KLT standard"
+    np.testing.assert_allclose(response["latch_xyzrxryrz"][:3], [0.15, -0.12, 0.80], atol=1e-6)
+    np.testing.assert_allclose(response["tag_xyzrxryrz"][:3], [0.15, -0.20, 0.80], atol=1e-6)
+
+
+
+
 
 

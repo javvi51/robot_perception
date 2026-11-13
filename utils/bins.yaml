@@ -7,7 +7,10 @@
 tag_size_m: 0.06
 bins:
   - tag_id: 0
+    side_tag_id: 1
     name: "LiU Blue"
+    part: "part_a"
+    latch_offset_in_tag_m: [0.0, 0.08, 0.013]  # [dx, dy, dz] (m) from side AprilTag center to rim latching point
     dimensions:
       length: 0.30       # X-axis length
       width: 0.20        # Y-axis width
@@ -18,8 +21,11 @@ bins:
       cutout_height: 0.12 # Z-level where cutout shelf sits
       taper2: 0.09       # Taper angle specifically for the cutout wall
 
-  - tag_id: 2
+  - tag_id: 4
+    side_tag_id: 5
     name: "LiU White"
+    part: ""
+    latch_offset_in_tag_m: [0.0, 0.06, 0.0]  # [dx, dy, dz] (m) from side AprilTag center to rim latching point
     dimensions:
       length: 0.22
       width: 0.16
@@ -30,8 +36,11 @@ bins:
       cutout_height: 0.09
       taper2: 4.0
 
-  - tag_id: 4
+  - tag_id: 2
+    side_tag_id: 3
     name: "Husqvarna"
+    part: "part_b"
+    latch_offset_in_tag_m: [0.0, 0.049, 0.004]  # [dx, dy, dz] (m) from side AprilTag center to rim latching point
     dimensions:
       length: 0.32
       width: 0.23

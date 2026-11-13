@@ -2,6 +2,7 @@ import argparse
 from pathlib import Path
 import time
 
+import cv2
 import numpy as np
 import pyrealsense2 as rs
 import torch
@@ -23,6 +24,7 @@ from graspgenx.utils.viser_utils import (
 )
 from utils.scene_filters import (
     FastFoundationStereo,
+    align_depth_to_color,
     apply_table_filter,
     detect_bin_walls,
     ffs_depth_from_stereo,
@@ -35,7 +37,7 @@ BOTTOM_CROP_FRACTION = 0.20
 RANSAC_DISTANCE_THRESHOLD_M = 0.005
 FASTSAM_DEFAULT_MODEL = "FastSAM-s.pt"
 FASTSAM_IMAGE_SIZE = 1024
-FASTSAM_CONFIDENCE = 0.8
+FASTSAM_CONFIDENCE = 0.75
 FASTSAM_IOU = 0.9
 FASTSAM_MIN_SEED_OVERLAP = 0.20
 DEFAULT_NUM_GRASPS = 100
@@ -52,6 +54,7 @@ def parse_args():
     
     # 1. Core Model & Scene Configuration
     parser.add_argument("--scene-mode", choices=SCENE_MODES, default="bin", help="Scene filter before segmentation.")
+    parser.add_argument("--part", default=None, help="Optional part name in bins.yaml to select the matching bin AprilTag.")
     parser.add_argument("--fastsam-model", default=FASTSAM_DEFAULT_MODEL, help="FastSAM model name or path.")
     parser.add_argument("--ffs-model", type=Path, default=None, help="Optional Fast-FoundationStereo ONNX path.")
     parser.add_argument("--emitter", action=argparse.BooleanOptionalAction, default=True, help="Enable RealSense IR emitter.")
@@ -70,8 +73,8 @@ def parse_args():
     parser.add_argument("--moe-z-offsets-cm", default="-2,0")
     parser.add_argument("--moe-outlier-threshold", type=float, default=0.014)
     parser.add_argument("--moe-obb-mode", choices=("advanced", "pca"), default="advanced")
-    parser.add_argument("--moe-skip-obb-rule", choices=("auto", "never"), default="auto")
-    parser.add_argument("--moe-obb-density", choices=("sparse", "dense", "dense-topandside"), default="dense-topandside")
+    parser.add_argument("--moe-skip-obb-rule", choices=("auto", "never"), default="never")
+    parser.add_argument("--moe-obb-density", choices=("sparse", "dense", "dense-topandside"), default="dense")
     parser.add_argument("--moe-obb-position-spacing-cm", type=float, default=1.0)
 
     # 3. Collision Filtering & Scene Point Limits
@@ -84,7 +87,7 @@ def parse_args():
     # 4. Acceleration, Visualization & Execution Flags
     parser.add_argument("--tensorrt", action="store_true", help="Enable TensorRT acceleration.")
     parser.add_argument("--tensorrt-precision", choices=("fp32", "fp16"), default="fp32")
-    parser.add_argument("--viser-port", type=int, default=8080, help="Viser web server port.")
+    parser.add_argument("--viser-port", type=int, default=8085, help="Viser web server port.")
     parser.add_argument("--max-visualized-grasps", type=int, default=50, help="Max top grasps to render per object.")
     parser.add_argument("--no-visualization", action="store_true", help="Skip Viser server visualization.")
     
@@ -114,7 +117,7 @@ def transform_point_cloud(point_cloud, transform):
 
 
 #region Scene Filtering and Segmentation
-def filter_scene_frame(color_image, depth_image, intrinsics, depth_scale, scene_mode, scene_geometry=None):
+def filter_scene_frame(color_image, depth_image, intrinsics, depth_scale, scene_mode, scene_geometry=None, part_name=None):
     """Apply the selected scene pre-filter before object segmentation."""
     
     # 1. Handle flat table workspace mode
@@ -128,7 +131,7 @@ def filter_scene_frame(color_image, depth_image, intrinsics, depth_scale, scene_
     # 2. Handle structured bin workspace mode
     if scene_mode == "bin":
         f_color, f_depth, keep_mask, geom = detect_bin_walls(
-            color_image, depth_image, intrinsics, bin_geometry=scene_geometry
+            color_image, depth_image, intrinsics, bin_geometry=scene_geometry, part_name=part_name
         )
         f_color, f_depth = remove_bottom_region(f_color, f_depth, BOTTOM_CROP_FRACTION)
         keep_mask &= f_depth > 0
@@ -270,6 +273,8 @@ def run_grasp_estimation(object_point_clouds, object_masks, filtered_depth, intr
 
     # 1. Prepare gripper collision surface and static scene/bin points
     gripper = grasp_sampler.get_gripper_info()
+    tool_tcp = getattr(gripper, "tool_tcp_transform", None)
+    tool_tcp = np.eye(4, dtype=np.float32) if tool_tcp is None else np.asarray(tool_tcp, dtype=np.float32)
     sampled_surface, _ = trimesh.sample.sample_surface(gripper.collision_mesh, args.num_collision_samples)
     gripper_surface_points = np.asarray(sampled_surface, dtype=np.float32)
     filtered_valid_mask = np.isfinite(filtered_depth) & (filtered_depth > 0)
@@ -308,9 +313,19 @@ def run_grasp_estimation(object_point_clouds, object_masks, filtered_depth, intr
             collision_threshold=args.collision_threshold, gripper_surface_points=gripper_surface_points
         )
 
+        rejected_grasps, rejected_scores = grasps[~collision_free], scores[~collision_free]
         grasps, scores = grasps[collision_free], scores[collision_free]
         tags = [t for t, keep in zip(tags, collision_free) if keep]
-        results[idx] = (transform_poses(grasps, camera_from_planner), scores, tags, transform_obb(obb, camera_from_planner))
+        camera_grasps = transform_poses(grasps @ tool_tcp, camera_from_planner)
+        camera_rejected_grasps = transform_poses(rejected_grasps @ tool_tcp, camera_from_planner)
+        results[idx] = (
+            camera_grasps,
+            scores,
+            tags,
+            transform_obb(obb, camera_from_planner),
+            camera_rejected_grasps,
+            rejected_scores,
+        )
 
         print(f"Object {idx}: {len(point_cloud)} points | Collision-free grasps: {len(grasps)} (threshold={args.collision_threshold:.3f}m)")
         if len(grasps) > 0:
@@ -372,7 +387,9 @@ def visualize_frame_and_grasps(
     for object_index, (object_pc, result) in enumerate(
         zip(object_point_clouds, grasp_results)
     ):
-        grasps, scores, _, obb = result
+        grasps, scores, _, obb = result[:4]
+        rejected_grasps = result[4] if len(result) > 4 else np.empty((0, 4, 4), dtype=np.float32)
+        rejected_scores = result[5] if len(result) > 5 else np.empty((0,), dtype=np.float32)
         prefix = f"objects/{object_index}"
         visualize_pointcloud(
             vis,
@@ -394,24 +411,39 @@ def visualize_frame_and_grasps(
                 T=obb_transform,
                 color=[255, 130, 0],
             )
-        if len(grasps) == 0:
-            continue
+        tool_tcp = getattr(gripper, "tool_tcp_transform", None)
+        tcp_to_base = np.eye(4) if tool_tcp is None else np.linalg.inv(np.asarray(tool_tcp, dtype=np.float64))
 
-        scores = np.asarray(scores)
-        order = np.argsort(np.nan_to_num(scores, nan=-np.inf))[::-1]
-        order = order[:max_visualized_grasps]
-        score_colors = get_color_from_score(scores, use_255_scale=True)
-        for rank, grasp_index in enumerate(order):
-            visualize_x_grasp(
-                vis,
-                f"{prefix}/grasps/{rank:03d}",
-                camera_to_planner @ grasps[grasp_index],
-                color=(
-                    [0, 100, 255] if rank == 0 else score_colors[grasp_index].tolist()
-                ),
-                gripper_info=gripper,
-                linewidth=4.0 if rank == 0 else 1.5,
-            )
+        if len(grasps) > 0:
+            scores = np.asarray(scores)
+            order = np.argsort(np.nan_to_num(scores, nan=-np.inf))[::-1]
+            order = order[:max_visualized_grasps]
+            score_colors = get_color_from_score(scores, use_255_scale=True)
+            for rank, grasp_index in enumerate(order):
+                visualize_x_grasp(
+                    vis,
+                    f"{prefix}/grasps/{rank:03d}",
+                    camera_to_planner @ grasps[grasp_index] @ tcp_to_base,
+                    color=(
+                        [0, 100, 255] if rank == 0 else score_colors[grasp_index].tolist()
+                    ),
+                    gripper_info=gripper,
+                    linewidth=4.0 if rank == 0 else 1.5,
+                )
+
+        if len(rejected_grasps) > 0:
+            rejected_scores = np.asarray(rejected_scores)
+            rej_order = np.argsort(np.nan_to_num(rejected_scores, nan=-np.inf))[::-1]
+            rej_order = rej_order[:max_visualized_grasps]
+            for rank, grasp_index in enumerate(rej_order):
+                visualize_x_grasp(
+                    vis,
+                    f"{prefix}/rejected_grasps/{rank:03d}",
+                    camera_to_planner @ rejected_grasps[grasp_index] @ tcp_to_base,
+                    color=[255, 0, 0],
+                    gripper_info=gripper,
+                    linewidth=1.5,
+                )
 
 def main(args=None):
     args = parse_args() if args is None else args
@@ -429,8 +461,9 @@ def main(args=None):
     ffs_model = FastFoundationStereo(onnx_path=getattr(args, "ffs_model", None))
     grasp_sampler = create_grasp_sampler(args)
 
-    # 3. Configure RealSense stereo IR pipeline
+    # 3. Configure RealSense RGB + stereo IR pipeline
     pipeline, config = rs.pipeline(), rs.config()
+    config.enable_stream(rs.stream.color, 1280, 720, rs.format.bgr8, 15)
     config.enable_stream(rs.stream.infrared, 1, 1280, 720, rs.format.y8, 15)
     config.enable_stream(rs.stream.infrared, 2, 1280, 720, rs.format.y8, 15)
 
@@ -440,9 +473,12 @@ def main(args=None):
     if depth_sensor.supports(rs.option.emitter_enabled):
         depth_sensor.set_option(rs.option.emitter_enabled, 1.0 if getattr(args, "emitter", True) else 0.0)
 
+    color_profile = profile.get_stream(rs.stream.color).as_video_stream_profile()
     ir1_profile = profile.get_stream(rs.stream.infrared, 1).as_video_stream_profile()
     ir2_profile = profile.get_stream(rs.stream.infrared, 2).as_video_stream_profile()
-    intrinsics = ir1_profile.get_intrinsics()
+    intrinsics = color_profile.get_intrinsics()
+    ir_intrinsics = ir1_profile.get_intrinsics()
+    ir_to_color_extr = ir1_profile.get_extrinsics_to(color_profile)
     baseline_m = abs(ir1_profile.get_extrinsics_to(ir2_profile).translation[0])
     depth_scale = 1.0
 
@@ -451,20 +487,23 @@ def main(args=None):
             pipeline.wait_for_frames()
 
         frames = pipeline.wait_for_frames()
+        c_frame = frames.get_color_frame()
         ir1_frame, ir2_frame = frames.get_infrared_frame(1), frames.get_infrared_frame(2)
-        if not ir1_frame or not ir2_frame:
-            raise RuntimeError("RealSense camera failed to return a complete stereo IR frame.")
+        if not c_frame or not ir1_frame or not ir2_frame:
+            raise RuntimeError("RealSense camera failed to return a complete color + stereo IR frame.")
 
+        color_image = np.asanyarray(c_frame.get_data()).copy()
         left_ir = np.asanyarray(ir1_frame.get_data()).copy()
         right_ir = np.asanyarray(ir2_frame.get_data()).copy()
-        color_image = np.repeat(left_ir[:, :, None], 3, axis=2)
-        depth_image = ffs_depth_from_stereo(ffs_model, left_ir, right_ir, intrinsics, baseline_m)
+        ir_depth = ffs_depth_from_stereo(ffs_model, left_ir, right_ir, ir_intrinsics, baseline_m)
+        depth_image = align_depth_to_color(ir_depth, ir_intrinsics, intrinsics, ir_to_color_extr)
     finally:
         pipeline.stop()
 
     # 5. Scene filtering and object segmentation
     filtered_color, filtered_depth, keep_mask, scene_geometry = filter_scene_frame(
-        color_image, depth_image, intrinsics, depth_scale, args.scene_mode
+        color_image, depth_image, intrinsics, depth_scale, args.scene_mode,
+        part_name=getattr(args, "part", None),
     )
     cam_to_planner = camera_to_planner_transform(args.scene_mode, scene_geometry)
     

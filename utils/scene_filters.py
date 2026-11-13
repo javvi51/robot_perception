@@ -193,7 +193,7 @@ def detect_apriltag_poses(bgr, K, dist, tag_size_m=0.06):
             tags.append({"id": int(tid), "rvec": rvec, "tvec": tvec, "corners": corners[i][0]})
     return tags
 
-def detect_bin_walls(color_image, depth_image, intrinsics, bin_geometry=None):
+def detect_bin_walls(color_image, depth_image, intrinsics, bin_geometry=None, part_name=None):
     color, depth = np.asarray(color_image), np.asarray(depth_image)
     keep = np.isfinite(depth) & (depth > 0)
     f_color, f_depth = color.copy(), depth.copy()
@@ -205,27 +205,138 @@ def detect_bin_walls(color_image, depth_image, intrinsics, bin_geometry=None):
     tags = detect_apriltag_poses(color.copy(), K, dist, tag_size_m)
     tag_mask = _mask_apriltag_corners(depth.shape, tags)
     supported = [t for t in tags if int(t["id"]) in bins]
+
+    if part_name is not None:
+        requested = str(part_name).strip()
+        matching_tag_ids = {
+            tid for tid, cfg in bins.items()
+            if str(cfg.get("part", "")).strip() == requested
+        }
+        if not matching_tag_ids:
+            raise ValueError(f"Unknown part '{part_name}' in {BIN_CONFIG_PATH.name}.")
+        supported = [t for t in supported if int(t["id"]) in matching_tag_ids]
     
     if supported:
         tag = max(supported, key=lambda t: cv2.contourArea(np.asarray(t["corners"], dtype=np.float32)))
-        v_cam, faces, z_axis = _mesh_for_detected_bin(tag, bins[int(tag["id"])])
+        bin_cfg = bins[int(tag["id"])]
+        v_cam, faces, z_axis = _mesh_for_detected_bin(tag, bin_cfg)
         R, _ = cv2.Rodrigues(tag["rvec"])
         t_cam = np.eye(4, dtype=np.float64)
         t_cam[:3, :3], t_cam[:3, 3] = R, np.asarray(tag["tvec"], dtype=np.float64).ravel()
         geometry = {
-            "tag_id": int(tag["id"]), "bin_name": bins[int(tag["id"])].get("name", f"bin {tag['id']}"),
-            "tag_pose_camera": t_cam, "vertices_camera": v_cam, "z_axis_camera": z_axis, "faces": faces, "tag_detected": True
+            "tag_id": int(tag["id"]),
+            "bin_name": bin_cfg.get("name", f"bin {tag['id']}"),
+            "part": bin_cfg.get("part", ""),
+            "tag_pose_camera": t_cam,
+            "vertices_camera": v_cam,
+            "z_axis_camera": z_axis,
+            "faces": faces,
+            "tag_detected": True,
         }
-    elif isinstance(bin_geometry, dict) and "vertices_camera" in bin_geometry:
+    elif part_name is None and isinstance(bin_geometry, dict) and "vertices_camera" in bin_geometry:
         geometry = {**bin_geometry, "tag_detected": False}
     else:
-        return f_color, f_depth, keep, {"tag_id": None, "tag_detected": False}
+        return f_color, f_depth, keep, {"tag_id": None, "part": part_name, "tag_detected": False}
         
     roi = _project_bin_roi(depth.shape, K, dist, geometry["vertices_camera"])
     keep &= roi & ~tag_mask
     f_color[~keep] = 0
     f_depth[~keep] = 0
     return f_color, f_depth, keep, geometry
+
+
+def _project_bin_mesh_mask(shape, K, dist, v_cam, faces=None):
+    """Project all 3D synthetic bin vertices/faces onto a 2D boolean image mask."""
+    v_cam = np.asarray(v_cam, dtype=np.float64)
+    if v_cam.ndim != 2 or v_cam.shape[1] != 3 or not np.all(v_cam[:, 2] > 1e-6):
+        return np.zeros(shape[:2], dtype=bool)
+
+    proj = _project_points(v_cam, K, dist)
+    if not np.isfinite(proj).all():
+        return np.zeros(shape[:2], dtype=bool)
+
+    h, w = shape[:2]
+    proj_i32 = np.rint(np.clip(proj, [-2 * w, -2 * h], [3 * w, 3 * h])).astype(np.int32)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    if faces is not None:
+        for face in np.asarray(faces, dtype=np.int32):
+            cv2.fillConvexPoly(mask, proj_i32[face], 1)
+    if len(proj_i32) >= 4:
+        cv2.fillConvexPoly(mask, proj_i32[:4], 1)
+    hull = cv2.convexHull(proj_i32[:8] if len(proj_i32) >= 8 else proj_i32)
+    cv2.fillConvexPoly(mask, hull, 1)
+    return mask.astype(bool)
+
+
+def detect_bin_latch_pose(color_image, intrinsics, part_name=None):
+    """Detect the side AprilTag (odd ID) for a bin and return its rim latching pose and synthetic bin geometry in the camera frame."""
+    color = np.asarray(color_image)
+    bins, tag_size_m = _load_bin_library(str(BIN_CONFIG_PATH.resolve()))
+    side_bins = {int(cfg.get("side_tag_id", tid + 1)): cfg for tid, cfg in bins.items()}
+
+    if part_name is not None:
+        requested = str(part_name).strip()
+        side_bins = {
+            side_tid: cfg for side_tid, cfg in side_bins.items()
+            if str(cfg.get("part", "")).strip() == requested
+        }
+        if not side_bins:
+            raise ValueError(f"Unknown part '{part_name}' in {BIN_CONFIG_PATH.name}.")
+
+    K = np.array([[intrinsics.fx, 0, intrinsics.ppx], [0, intrinsics.fy, intrinsics.ppy], [0, 0, 1]], dtype=np.float64)
+    dist = np.asarray(getattr(intrinsics, "coeffs", np.zeros(5)), dtype=np.float64).reshape(-1)
+
+    tags = detect_apriltag_poses(color.copy(), K, dist, tag_size_m)
+    supported = [t for t in tags if int(t["id"]) in side_bins]
+    if not supported:
+        target_desc = f" for part '{part_name}'" if part_name else ""
+        raise RuntimeError(f"Requested bin side AprilTag{target_desc} was not detected in the frame.")
+
+    tag = max(supported, key=lambda t: cv2.contourArea(np.asarray(t["corners"], dtype=np.float32)))
+    side_tag_id = int(tag["id"])
+    bin_cfg = side_bins[side_tag_id]
+
+    R_tag, _ = cv2.Rodrigues(tag["rvec"])
+    t_tag = np.asarray(tag["tvec"], dtype=np.float64).ravel()
+    tag_pose_camera = np.eye(4, dtype=np.float64)
+    tag_pose_camera[:3, :3] = R_tag
+    tag_pose_camera[:3, 3] = t_tag
+
+    offset_in_tag = np.asarray(bin_cfg.get("latch_offset_in_tag_m", [0.0, 0.0, 0.0]), dtype=np.float64).reshape(3)
+    latch_position_cam = t_tag + R_tag @ offset_in_tag
+
+    # Orientation perpendicular to the side AprilTag (approach along -Z_tag into the bin face, +Y up)
+    x_axis = -R_tag[:, 0]
+    y_axis = R_tag[:, 1]
+    z_axis = -R_tag[:, 2]
+    latch_pose_camera = np.eye(4, dtype=np.float64)
+    latch_pose_camera[:3, :3] = np.column_stack((x_axis, y_axis, z_axis))
+    latch_pose_camera[:3, 3] = latch_position_cam
+
+    # Reconstruct synthetic 3D bin mesh anchored at the front-top rim latching point
+    dims = bin_cfg.get("dimensions", {})
+    params = bin_cfg.get("parameters", {})
+    vertices_local, faces = generate_bin_mesh(**dims, **params)
+    length = float(dims.get("length", 0.40))
+    width = float(dims.get("width", 0.30))
+    latch_anchor_local = np.array([length, width / 2.0, 0.0], dtype=np.float64)
+    # Bin axes in camera frame: +X_bin = +Z_tag (front wall normal), +Y_bin = +X_tag (right), +Z_bin = +Y_tag (up)
+    R_bin_cam = np.column_stack((R_tag[:, 2], R_tag[:, 0], R_tag[:, 1]))
+    vertices_camera = (R_bin_cam @ (vertices_local - latch_anchor_local).T).T + latch_position_cam.reshape(1, 3)
+    bin_mask = _project_bin_mesh_mask(color.shape[:2], K, dist, vertices_camera, faces)
+
+    return {
+        "side_tag_id": side_tag_id,
+        "tag_id": int(bin_cfg["tag_id"]),
+        "bin_name": bin_cfg.get("name", f"bin {bin_cfg['tag_id']}"),
+        "part": bin_cfg.get("part", ""),
+        "tag_pose_camera": tag_pose_camera,
+        "latch_pose_camera": latch_pose_camera,
+        "vertices_camera": vertices_camera,
+        "faces": faces,
+        "z_axis_camera": R_bin_cam[:, 2],
+        "bin_mask": bin_mask,
+    }
 
 # endregion
 
@@ -422,6 +533,31 @@ def ffs_depth_from_stereo(model, left_image, right_image, intrinsics, baseline_m
     """Predict a metric depth image (m) in the left camera frame from a rectified stereo pair."""
     disparity = model(preprocess_stereo_image(left_image), preprocess_stereo_image(right_image))
     return disparity_to_depth(disparity, intrinsics.width, intrinsics.height, intrinsics.fx, baseline_m)
+
+
+def align_depth_to_color(depth_m, source_intrinsics, target_intrinsics, extrinsics_to_color):
+    """Reproject a metric depth map from a source (IR1) camera frame into the color camera frame."""
+    points, _, _, _ = depth_to_point_cloud(depth_m, source_intrinsics, depth_scale=1.0)
+    if len(points) == 0:
+        return np.zeros((target_intrinsics.height, target_intrinsics.width), dtype=np.float32)
+
+    R = np.asarray(extrinsics_to_color.rotation, dtype=np.float32).reshape(3, 3)
+    t = np.asarray(extrinsics_to_color.translation, dtype=np.float32).reshape(1, 3)
+    pts_color = points @ R.T + t
+
+    valid_z = pts_color[:, 2] > 1e-6
+    pts_color = pts_color[valid_z]
+    u = np.rint(pts_color[:, 0] * target_intrinsics.fx / pts_color[:, 2] + target_intrinsics.ppx).astype(np.int32)
+    v = np.rint(pts_color[:, 1] * target_intrinsics.fy / pts_color[:, 2] + target_intrinsics.ppy).astype(np.int32)
+
+    in_bounds = (u >= 0) & (u < target_intrinsics.width) & (v >= 0) & (v < target_intrinsics.height)
+    u, v, z = u[in_bounds], v[in_bounds], pts_color[in_bounds, 2]
+
+    # Sort far-to-near so nearer points overwrite farther ones at the same pixel
+    order = np.argsort(z)[::-1]
+    aligned_depth = np.zeros((target_intrinsics.height, target_intrinsics.width), dtype=np.float32)
+    aligned_depth[v[order], u[order]] = z[order]
+    return aligned_depth
 
 
 def ffs_point_cloud(model, left_image, right_image, intrinsics, baseline_m):
