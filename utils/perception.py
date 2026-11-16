@@ -312,6 +312,9 @@ class PerceptionService:
 
         latch_pose_tcp = self.camera_to_tcp @ latch_info["latch_pose_camera"]
         tag_pose_tcp = self.camera_to_tcp @ latch_info["tag_pose_camera"]
+        bin_center_pose, bin_center_xyzrxryrz = compute_bin_center_pose_tcp(
+            latch_info, self.camera_to_tcp
+        )
 
         return {
             "status": "ok",
@@ -321,6 +324,8 @@ class PerceptionService:
             "tag_id": latch_info["tag_id"],
             "side_tag_id": latch_info["side_tag_id"],
             "bin_name": latch_info["bin_name"],
+            "bin_center_pose": bin_center_pose.tolist(),
+            "bin_center_xyzrxryrz": bin_center_xyzrxryrz,
             "latch_pose": latch_pose_tcp.tolist(),
             "latch_xyzrxryrz": matrix_to_xyzrxryrz(latch_pose_tcp),
             "tag_pose": tag_pose_tcp.tolist(),

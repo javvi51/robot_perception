@@ -39,12 +39,38 @@ def load_camera_to_tcp(extrinsics_path):
         return np.asarray(data["camera_to_tcp"]["T"], dtype=np.float64)
 
 
+def compute_bin_center_pose_camera(scene_geometry):
+    """Return the 4x4 bin bottom-plane center pose in the camera frame."""
+    vertices = np.asarray(scene_geometry["vertices_camera"], dtype=np.float64)
+    bottom_center_cam = vertices[4:8].mean(axis=0)
+
+    x_axis = ((vertices[5] - vertices[4]) + (vertices[6] - vertices[7])) * 0.5
+    x_axis /= np.linalg.norm(x_axis)
+
+    z_axis = np.asarray(scene_geometry["z_axis_camera"], dtype=np.float64)
+    if np.dot(z_axis, vertices[:4].mean(axis=0) - bottom_center_cam) < 0:
+        z_axis = -z_axis
+    z_axis /= np.linalg.norm(z_axis)
+
+    y_axis = np.cross(z_axis, x_axis)
+    y_axis /= np.linalg.norm(y_axis)
+    x_axis = np.cross(y_axis, z_axis)
+    x_axis /= np.linalg.norm(x_axis)
+
+    bin_pose_camera = np.eye(4, dtype=np.float64)
+    bin_pose_camera[:3, :3] = np.column_stack((x_axis, y_axis, z_axis))
+    bin_pose_camera[:3, 3] = bottom_center_cam
+    return bin_pose_camera
+
+
 def format_latch_pose_record(latch_info, camera_to_tcp):
-    """Build a dictionary with camera and TCP latching poses for YAML export or logging."""
+    """Build a dictionary with camera and TCP latching and bin center poses for YAML export or logging."""
     latch_cam = np.asarray(latch_info["latch_pose_camera"], dtype=np.float64)
     tag_cam = np.asarray(latch_info["tag_pose_camera"], dtype=np.float64)
+    bin_center_cam = compute_bin_center_pose_camera(latch_info)
     latch_tcp = camera_to_tcp @ latch_cam
     tag_tcp = camera_to_tcp @ tag_cam
+    bin_center_tcp = camera_to_tcp @ bin_center_cam
 
     return {
         "part": latch_info.get("part", ""),
@@ -53,8 +79,11 @@ def format_latch_pose_record(latch_info, camera_to_tcp):
         "side_tag_id": int(latch_info["side_tag_id"]),
         "latch_point_camera_m": latch_cam[:3, 3].tolist(),
         "latch_pose_camera_xyzrxryrz": matrix_to_xyzrxryrz(latch_cam),
+        "bin_center_camera_m": bin_center_cam[:3, 3].tolist(),
+        "bin_center_pose_camera_xyzrxryrz": matrix_to_xyzrxryrz(bin_center_cam),
         "tag_pose_camera_xyzrxryrz": matrix_to_xyzrxryrz(tag_cam),
         "latch_pose_tcp_xyzrxryrz": matrix_to_xyzrxryrz(latch_tcp),
+        "bin_center_pose_tcp_xyzrxryrz": matrix_to_xyzrxryrz(bin_center_tcp),
         "tag_pose_tcp_xyzrxryrz": matrix_to_xyzrxryrz(tag_tcp),
     }
 
@@ -135,26 +164,33 @@ def visualize_bin_pull(color_image, depth_image, intrinsics, latch_info=None, re
 
         tag_pose_cam = latch_info["tag_pose_camera"]
         latch_pose_cam = latch_info["latch_pose_camera"]
+        bin_center_pose_cam = compute_bin_center_pose_camera(latch_info)
 
         tag_px = draw_camera_frame_axes(rgb, tag_pose_cam, K, dist, axis_len=0.04)
         latch_px = draw_camera_frame_axes(rgb, latch_pose_cam, K, dist, axis_len=0.06)
+        center_px = draw_camera_frame_axes(rgb, bin_center_pose_cam, K, dist, axis_len=0.05)
 
         cv2.line(rgb, tag_px, latch_px, (0, 255, 255), 2, cv2.LINE_AA)
         cv2.circle(rgb, latch_px, 6, (0, 165, 255), -1)
         cv2.circle(rgb, latch_px, 8, (255, 255, 255), 2)
+        cv2.circle(rgb, center_px, 5, (255, 0, 255), -1)
 
         tag_label = f"Side Tag {latch_info['side_tag_id']} ({latch_info['bin_name']}, part={latch_info['part']})"
         cv2.putText(rgb, tag_label, (tag_px[0] + 10, tag_px[1] + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
 
         latch_xyz = latch_pose_cam[:3, 3]
         latch_xyzrxryrz = matrix_to_xyzrxryrz(latch_pose_cam)
+        bin_center_xyz = bin_center_pose_cam[:3, 3]
         latch_label = f"Latch cam [m]: [{latch_xyz[0]:+.3f}, {latch_xyz[1]:+.3f}, {latch_xyz[2]:+.3f}]"
         cv2.putText(rgb, latch_label, (latch_px[0] + 10, latch_px[1] - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
+        center_label = f"Bin center cam [m]: [{bin_center_xyz[0]:+.3f}, {bin_center_xyz[1]:+.3f}, {bin_center_xyz[2]:+.3f}]"
+        cv2.putText(rgb, center_label, (center_px[0] + 10, center_px[1] - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 100, 255), 2)
 
         hud_lines = [
             f"Detected: {latch_info['bin_name']} | part: '{latch_info['part']}' | side_tag_id: {latch_info['side_tag_id']} (bin tag_id: {latch_info['tag_id']})",
             f"Latch Point (Camera) [m]:   X={latch_xyz[0]:+.4f}  Y={latch_xyz[1]:+.4f}  Z={latch_xyz[2]:+.4f}",
             f"Latch RotVec (Camera) [rad]: rX={latch_xyzrxryrz[3]:+.3f} rY={latch_xyzrxryrz[4]:+.3f} rZ={latch_xyzrxryrz[5]:+.3f}",
+            f"Bin Center (Camera) [m]:    X={bin_center_xyz[0]:+.4f}  Y={bin_center_xyz[1]:+.4f}  Z={bin_center_xyz[2]:+.4f}",
         ]
         for idx, line in enumerate(hud_lines):
             cv2.putText(rgb, line, (12, 60 + idx * 26), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)

@@ -736,6 +736,19 @@ def test_perception_service_pull_bin_returns_tcp_latch_pose(monkeypatch):
     latch_pose_cam[:3, 3] = [0.05, 0.08, 0.50]
     tag_pose_cam = np.eye(4, dtype=np.float64)
     tag_pose_cam[:3, 3] = [0.05, 0.0, 0.50]
+    vertices_camera = np.array(
+        [
+            [0.0, 0.0, 0.5],
+            [0.4, 0.0, 0.5],
+            [0.4, 0.2, 0.5],
+            [0.0, 0.2, 0.5],
+            [0.0, 0.0, 0.7],
+            [0.4, 0.0, 0.7],
+            [0.4, 0.2, 0.7],
+            [0.0, 0.2, 0.7],
+        ],
+        dtype=np.float64,
+    )
 
     monkeypatch.setattr(
         perception,
@@ -747,6 +760,8 @@ def test_perception_service_pull_bin_returns_tcp_latch_pose(monkeypatch):
             "part": part_name,
             "latch_pose_camera": latch_pose_cam,
             "tag_pose_camera": tag_pose_cam,
+            "vertices_camera": vertices_camera,
+            "z_axis_camera": np.array([0.0, 0.0, -1.0], dtype=np.float64),
         },
     )
 
@@ -761,6 +776,8 @@ def test_perception_service_pull_bin_returns_tcp_latch_pose(monkeypatch):
     assert response["bin_name"] == "KLT standard"
     np.testing.assert_allclose(response["latch_xyzrxryrz"][:3], [0.15, -0.12, 0.80], atol=1e-6)
     np.testing.assert_allclose(response["tag_xyzrxryrz"][:3], [0.15, -0.20, 0.80], atol=1e-6)
+    np.testing.assert_allclose(response["bin_center_xyzrxryrz"][:3], [0.3, -0.1, 1.0], atol=1e-6)
+    np.testing.assert_allclose(np.asarray(response["bin_center_pose"])[:3, :3], np.diag([1.0, -1.0, -1.0]), atol=1e-6)
 
 
 
