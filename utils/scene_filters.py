@@ -34,11 +34,20 @@ def remove_bottom_region(color_image, depth_image, bottom_crop_fraction):
 
 
 # region Table Filters
-def fit_dominant_plane(points, ransac_iterations=1000, distance_threshold=0.005, min_inlier_ratio=0.1, max_points=50000):
+def fit_dominant_plane(
+    points,
+    ransac_iterations=1000,
+    distance_threshold=0.005,
+    min_inlier_ratio=0.1,
+    max_points=50000,
+    max_tilt_deg=55.0,
+):
     points = np.asarray(points, dtype=np.float32).reshape(-1, 3)
     points = points[np.isfinite(points).all(axis=1)]
     if len(points) < 3:
         raise ValueError("At least three valid points are required for RANSAC.")
+
+    min_z_component = float(np.cos(np.deg2rad(max_tilt_deg))) if max_tilt_deg is not None else 0.0
 
     rng = np.random.default_rng(0)
     if len(points) > max_points:
@@ -52,13 +61,15 @@ def fit_dominant_plane(points, ransac_iterations=1000, distance_threshold=0.005,
         if n_len < 1e-8:
             continue
         normal /= n_len
+        if abs(float(normal[2])) < min_z_component:
+            continue
 
         inliers = np.abs((points - a) @ normal) <= distance_threshold
         if best_inliers is None or inliers.sum() > best_inliers.sum():
             best_inliers = inliers
 
     if best_inliers is None or best_inliers.sum() < max(3, int(len(points) * min_inlier_ratio)):
-        raise RuntimeError("RANSAC did not find a dominant plane.")
+        raise RuntimeError("RANSAC did not find a dominant table plane within the allowed camera-Z tilt.")
 
     inlier_pts = points[best_inliers]
     origin = inlier_pts.mean(axis=0)
@@ -66,6 +77,8 @@ def fit_dominant_plane(points, ransac_iterations=1000, distance_threshold=0.005,
     _, _, Vt = np.linalg.svd(inlier_pts - origin, full_matrices=False)
     normal = Vt[-1]
     normal /= np.linalg.norm(normal)
+    if abs(float(normal[2])) < min_z_component:
+        raise RuntimeError("Refined plane normal is nearly perpendicular to camera Z (likely a wall).")
 
     view_vec = -origin
     if np.linalg.norm(view_vec) > 1e-8:
@@ -76,14 +89,14 @@ def fit_dominant_plane(points, ransac_iterations=1000, distance_threshold=0.005,
     return origin.astype(np.float32), normal.astype(np.float32)
 
 def apply_table_filter(
-    color_image, depth_image, intrinsics, depth_scale, table_plane=None, ransac_thres= 0.005):
+    color_image, depth_image, intrinsics, depth_scale, table_plane=None, ransac_thres=0.005, max_tilt_deg=55.0):
     """Filter aligned RGB/depth frames and return the plane for reuse."""
     # For table mode, we fit a dominant plane and keep points above it.
     points, rows, columns, _ = depth_to_point_cloud(
         depth_image, intrinsics, depth_scale
     )
     if table_plane is None:
-        table_plane = fit_dominant_plane(points)
+        table_plane = fit_dominant_plane(points, max_tilt_deg=max_tilt_deg)
 
     plane_origin, plane_normal = table_plane
     signed_distances = (points - plane_origin) @ plane_normal
@@ -161,6 +174,28 @@ def _project_bin_roi(shape, K, dist, v_cam):
     mask = np.zeros(shape, dtype=np.uint8)
     cv2.fillConvexPoly(mask, np.rint(proj).astype(np.int32), 1)
     return mask.astype(bool)
+
+
+def inset_bin_roi_mask(shape, intrinsics, scene_geometry, rim_inset_m=0.02):
+    """Return a 2D boolean mask of the bin interior with the top rim inset by ``rim_inset_m``."""
+    rim = np.asarray(scene_geometry["vertices_camera"][:4], dtype=np.float64)
+    if len(rim) != 4:
+        return np.ones(shape[:2], dtype=bool)
+
+    center = rim.mean(axis=0)
+    inset_rim = rim.copy()
+    for i in range(4):
+        vec = center - rim[i]
+        dist_m = float(np.linalg.norm(vec))
+        if dist_m > 1e-6:
+            inset_rim[i] = rim[i] + vec * min(rim_inset_m / dist_m, 0.45)
+
+    K = np.array(
+        [[intrinsics.fx, 0, intrinsics.ppx], [0, intrinsics.fy, intrinsics.ppy], [0, 0, 1]],
+        dtype=np.float64,
+    )
+    dist = np.asarray(getattr(intrinsics, "coeffs", np.zeros(5)), dtype=np.float64).reshape(-1)
+    return _project_bin_roi(shape[:2], K, dist, inset_rim)
 
 def _mask_apriltag_corners(shape, tags, scale=1.15):
     mask = np.zeros(shape, dtype=np.uint8)
@@ -439,6 +474,68 @@ def cluster_object_masks(masks, confidences, iou_threshold=0.5,
             clusters[root] |= mask
             cluster_confidences[root] = max(cluster_confidences[root], confidence)
     return list(clusters.values()), list(cluster_confidences.values())
+
+
+def filter_bin_background_objects(
+    object_pcs,
+    object_scores,
+    object_masks,
+    scene_geometry,
+    keep_mask,
+    camera_to_planner,
+    max_bin_extent_ratio=0.80,
+    max_mask_coverage=0.70,
+):
+    """Discard segmented objects that span the bin/background rather than a graspable part."""
+    if not object_pcs:
+        return object_pcs, object_scores, object_masks
+
+    valid_area = int(np.count_nonzero(keep_mask))
+
+    # Compute bin XY axes and dimensions in planner coordinates from the 4 rim corners
+    vertices = np.asarray(scene_geometry["vertices_camera"], dtype=np.float64)
+    bin_pts_planner = (vertices @ camera_to_planner[:3, :3].T) + camera_to_planner[:3, 3]
+    x_vec = bin_pts_planner[1, :2] - bin_pts_planner[0, :2]
+    y_vec = bin_pts_planner[3, :2] - bin_pts_planner[0, :2]
+    bin_length = float(np.linalg.norm(x_vec))
+    bin_width = float(np.linalg.norm(y_vec))
+    x_dir = x_vec / max(bin_length, 1e-8)
+    y_dir = y_vec / max(bin_width, 1e-8)
+
+    kept_pcs, kept_scores, kept_masks = [], [], []
+    for idx, (pc, score, mask) in enumerate(zip(object_pcs, object_scores, object_masks)):
+        mask_area = int(np.count_nonzero(mask))
+        if valid_area > 0 and (mask_area / valid_area) >= max_mask_coverage:
+            print(
+                f"Discarding segmented object {idx}: mask covers "
+                f"{100.0 * mask_area / valid_area:.1f}% of bin ROI (background/bin)."
+            )
+            continue
+
+        obj_pts = (np.asarray(pc, dtype=np.float64) @ camera_to_planner[:3, :3].T) + camera_to_planner[:3, 3]
+        proj_x = obj_pts[:, :2] @ x_dir
+        proj_y = obj_pts[:, :2] @ y_dir
+        obj_len = float(np.percentile(proj_x, 98.0) - np.percentile(proj_x, 2.0))
+        obj_wid = float(np.percentile(proj_y, 98.0) - np.percentile(proj_y, 2.0))
+
+        if (
+            bin_length > 1e-6
+            and bin_width > 1e-6
+            and obj_len >= max_bin_extent_ratio * bin_length
+            and obj_wid >= max_bin_extent_ratio * bin_width
+        ):
+            print(
+                f"Discarding segmented object {idx}: 3D extent "
+                f"({obj_len:.3f}m x {obj_wid:.3f}m) matches bin size "
+                f"({bin_length:.3f}m x {bin_width:.3f}m)."
+            )
+            continue
+
+        kept_pcs.append(pc)
+        kept_scores.append(score)
+        kept_masks.append(mask)
+
+    return kept_pcs, kept_scores, kept_masks
 
 # endregion
 

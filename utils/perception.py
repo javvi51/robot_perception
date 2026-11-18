@@ -34,11 +34,14 @@ from realsense_demo import (
     segment_frame_to_point_clouds,
     transform_poses,
 )
+from utils.get_hose_pose import estimate_hose_pose_3d, segment_hoses_from_depth
 from utils.scene_filters import (
     FastFoundationStereo,
     align_depth_to_color,
     detect_bin_latch_pose,
     ffs_depth_from_stereo,
+    filter_bin_background_objects,
+    inset_bin_roi_mask,
 )
 
 DEFAULT_HOST = "0.0.0.0"
@@ -184,6 +187,14 @@ class PerceptionService:
             depth_scale,
             self.device,
             self.args.min_object_points,
+        )
+        object_pcs, object_scores, object_masks = filter_bin_background_objects(
+            object_pcs,
+            object_scores,
+            object_masks,
+            scene_geometry,
+            keep_mask,
+            camera_to_planner,
         )
         fastsam_ms = (time.perf_counter() - t_sam) * 1000.0
 
@@ -366,6 +377,14 @@ class PerceptionService:
             self.device,
             self.args.min_object_points,
         )
+        object_pcs, object_scores, object_masks = filter_bin_background_objects(
+            object_pcs,
+            object_scores,
+            object_masks,
+            scene_geometry,
+            keep_mask,
+            camera_to_planner,
+        )
         fastsam_ms = (time.perf_counter() - t_sam) * 1000.0
 
         # 3. Sample synthetic bin points and estimate grasps (highest-confidence object with fallback)
@@ -399,12 +418,15 @@ class PerceptionService:
         best_grasp_pose = None
         best_grasp_xyzrxryrz = None
         best_grasp_score = None
+        obb_pose = None
+        obb_xyzrxryrzlwh = None
         ranked_grasps = []
         ranked_xyzrxryrz = []
         ranked_scores = []
 
         for idx, result in enumerate(grasp_results):
             grasps, scores = result[0], result[1]
+            obb = result[3] if len(result) > 3 else None
             if len(grasps) > 0:
                 selected_object_idx = idx
                 selected_fastsam_score = float(object_scores[idx])
@@ -416,6 +438,14 @@ class PerceptionService:
                 best_grasp_pose = ranked_grasps[0]
                 best_grasp_xyzrxryrz = ranked_xyzrxryrz[0]
                 best_grasp_score = float(ranked_scores[0])
+                if obb is not None:
+                    obb_pose_camera = np.eye(4, dtype=np.float64)
+                    obb_pose_camera[:3, :3] = obb["R"]
+                    obb_pose_camera[:3, 3] = obb["center"]
+                    obb_pose_tcp = self.camera_to_tcp @ obb_pose_camera
+                    obb_pose = obb_pose_tcp.tolist()
+                    lwh = (2.0 * np.asarray(obb["half_extent"], dtype=np.float64)).tolist()
+                    obb_xyzrxryrzlwh = matrix_to_xyzrxryrz(obb_pose_tcp) + lwh
                 break
 
         return {
@@ -431,6 +461,8 @@ class PerceptionService:
             "num_segmented_objects": len(object_pcs),
             "selected_object_index": selected_object_idx,
             "selected_object_fastsam_score": selected_fastsam_score,
+            "obb_pose": obb_pose,
+            "obb_xyzrxryrzlwh": obb_xyzrxryrzlwh,
             "num_grasps": len(ranked_grasps),
             "best_grasp_pose": best_grasp_pose,
             "best_grasp_xyzrxryrz": best_grasp_xyzrxryrz,
@@ -442,6 +474,88 @@ class PerceptionService:
                 "capture_and_ffs": round(capture_ffs_ms, 2),
                 "fastsam_bin_filter": round(fastsam_ms, 2),
                 "graspgenx": round(graspgenx_ms, 2),
+                "total": round(total_ms, 2),
+            },
+        }
+
+    def hose_picking(self, part=None):
+        """Run the hose-picking pipeline (scene_mode='bin') and return hose grasp poses in the TCP frame."""
+        t0 = time.perf_counter()
+        self.load_models()
+
+        # 1. Capture stereo IR frame and predict Fast-FoundationStereo depth
+        t_capture = time.perf_counter()
+        color_image, depth_image, intrinsics, depth_scale = self.capture_stereo_frame()
+        capture_ffs_ms = (time.perf_counter() - t_capture) * 1000.0
+
+        # 2. Filter scene in bin mode (matching requested part if provided)
+        t_seg = time.perf_counter()
+        _, _, keep_mask, scene_geometry = filter_scene_frame(
+            color_image, depth_image, intrinsics, depth_scale, scene_mode="bin", part_name=part
+        )
+        if not isinstance(scene_geometry, dict) or not {"vertices_camera", "z_axis_camera"}.issubset(scene_geometry):
+            target_desc = f" for part '{part}'" if part else ""
+            raise RuntimeError(f"Requested bin AprilTag{target_desc} was not detected in the frame.")
+
+        # 3. Discard the bin rim from the ROI and segment cylindrical hoses inside the bin
+        hose_keep_mask = keep_mask & inset_bin_roi_mask(
+            keep_mask.shape, intrinsics, scene_geometry, rim_inset_m=0.02
+        )
+        hose_diameter_m = float(getattr(self.args, "hose_diameter", 0.025))
+        depth_jump_thresh = float(getattr(self.args, "depth_jump_thresh", 0.006))
+        min_ridge_curvature_factor = float(getattr(self.args, "min_ridge_curvature_factor", 0.22))
+        instances, _ = segment_hoses_from_depth(
+            depth_image,
+            intrinsics,
+            hose_diameter_m=hose_diameter_m,
+            depth_jump_thresh=depth_jump_thresh,
+            min_ridge_curvature_factor=min_ridge_curvature_factor,
+            valid_mask=hose_keep_mask,
+        )
+
+        hose_poses = []
+        for inst in instances:
+            pose_info = estimate_hose_pose_3d(depth_image, inst, intrinsics)
+            if pose_info is not None:
+                hose_poses.append(pose_info)
+
+        # Order hoses by height / distance to camera (closest to camera is object0)
+        hose_poses.sort(key=lambda item: float(item["pose_camera"][2, 3]))
+        hose_seg_ms = (time.perf_counter() - t_seg) * 1000.0
+        total_ms = (time.perf_counter() - t0) * 1000.0
+
+        bin_center_pose, bin_center_xyzrxryrz = compute_bin_center_pose_tcp(
+            scene_geometry, self.camera_to_tcp
+        )
+
+        ranked_grasps = []
+        ranked_xyzrxryrz = []
+        for pose_info in hose_poses:
+            pose_tcp = self.camera_to_tcp @ pose_info["pose_camera"]
+            ranked_grasps.append(pose_tcp.tolist())
+            ranked_xyzrxryrz.append(matrix_to_xyzrxryrz(pose_tcp))
+
+        best_grasp_pose = ranked_grasps[0] if ranked_grasps else None
+        best_grasp_xyzrxryrz = ranked_xyzrxryrz[0] if ranked_xyzrxryrz else None
+
+        return {
+            "status": "ok",
+            "service": "hose-picking",
+            "scene_mode": "bin",
+            "frame": "tcp",
+            "part": scene_geometry.get("part", part),
+            "tag_id": scene_geometry.get("tag_id"),
+            "bin_name": scene_geometry.get("bin_name"),
+            "bin_center_pose": bin_center_pose.tolist(),
+            "bin_center_xyzrxryrz": bin_center_xyzrxryrz,
+            "num_segmented_hoses": len(ranked_grasps),
+            "best_grasp_pose": best_grasp_pose,
+            "best_grasp_xyzrxryrz": best_grasp_xyzrxryrz,
+            "grasps": ranked_grasps,
+            "grasps_xyzrxryrz": ranked_xyzrxryrz,
+            "timing_ms": {
+                "capture_and_ffs": round(capture_ffs_ms, 2),
+                "bin_filter_and_hose_seg": round(hose_seg_ms, 2),
                 "total": round(total_ms, 2),
             },
         }
@@ -463,6 +577,8 @@ class PerceptionService:
             return self.warmup()
         if service in ("bin-picking", "bin_picking", "binpicking"):
             return self.bin_picking(part=part)
+        if service in ("hose-picking", "hose_picking", "hosepicking"):
+            return self.hose_picking(part=part)
         if service in ("pull_bin", "pull-bin", "pullbin"):
             return self.pull_bin(part=part)
 
@@ -505,6 +621,9 @@ def parse_args():
     parser.add_argument("--ffs-model", type=Path, default=None, help="Optional local ONNX path for Fast-FoundationStereo.")
     parser.add_argument("--extrinsics", type=Path, default=DEFAULT_EXTRINSICS, help="YAML containing the camera-to-TCP transform.")
     parser.add_argument("--emitter", action=argparse.BooleanOptionalAction, default=True, help="Enable RealSense IR emitter.")
+    parser.add_argument("--hose-diameter", type=float, default=0.025, help="Known hose diameter (m) for hose-picking.")
+    parser.add_argument("--depth-jump-thresh", type=float, default=0.006, help="Sobel depth gradient threshold (m/px) for hose-picking.")
+    parser.add_argument("--min-ridge-curvature-factor", type=float, default=0.22, help="Min mean curvature factor for hose-picking.")
     parser.add_argument("--gripper-name", default="robotiq_hande", help="Gripper asset name.")
     parser.add_argument("--checkpoints", type=Path, default=None, help="GraspGenX checkpoint root directory.")
     parser.add_argument("--gen-pth", default=None, help="Generator checkpoint filename.")
