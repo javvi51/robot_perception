@@ -28,6 +28,7 @@ from utils.scene_filters import (
     apply_table_filter,
     detect_bin_walls,
     ffs_depth_from_stereo,
+    filter_bin_background_objects,
     remove_bottom_region,
     segment_valid_objects,
 )
@@ -35,13 +36,13 @@ from utils.scene_filters import (
 SCENE_MODES = ("table", "bin")
 BOTTOM_CROP_FRACTION = 0.20
 RANSAC_DISTANCE_THRESHOLD_M = 0.005
-FASTSAM_DEFAULT_MODEL = "FastSAM-s.pt"
+FASTSAM_DEFAULT_MODEL = "FastSAM.pt"
 FASTSAM_IMAGE_SIZE = 1024
-FASTSAM_CONFIDENCE = 0.75
+FASTSAM_CONFIDENCE = 0.7
 FASTSAM_IOU = 0.9
 FASTSAM_MIN_SEED_OVERLAP = 0.20
-DEFAULT_NUM_GRASPS = 100
-DEFAULT_GRASP_THRESHOLD = 0.7
+DEFAULT_NUM_GRASPS = 300
+DEFAULT_GRASP_THRESHOLD = 0.3
 MIN_OBJECT_POINTS = 100
 DEFAULT_COLLISION_THRESHOLD_M = 0.002
 DEFAULT_NUM_COLLISION_SAMPLES = 2000
@@ -58,7 +59,7 @@ def parse_args():
     parser.add_argument("--fastsam-model", default=FASTSAM_DEFAULT_MODEL, help="FastSAM model name or path.")
     parser.add_argument("--ffs-model", type=Path, default=None, help="Optional Fast-FoundationStereo ONNX path.")
     parser.add_argument("--emitter", action=argparse.BooleanOptionalAction, default=True, help="Enable RealSense IR emitter.")
-    parser.add_argument("--gripper-name", default="robotiq_hande", help="Gripper asset name.")
+    parser.add_argument("--gripper-name", default="robotiq_hande_ext", help="Gripper asset name.")
     parser.add_argument("--checkpoints", type=Path, default=None, help="Checkpoint root directory.")
     parser.add_argument("--gen-pth", default=None, help="Generator checkpoint filename.")
     parser.add_argument("--dis-pth", default=None, help="Discriminator checkpoint filename.")
@@ -70,12 +71,12 @@ def parse_args():
     parser.add_argument("--num-grasps", type=int, default=DEFAULT_NUM_GRASPS)
     parser.add_argument("--topk-num-grasps", type=int, default=-1)
     parser.add_argument("--moe-num-yaws", type=int, default=36)
-    parser.add_argument("--moe-z-offsets-cm", default="-2,0")
+    parser.add_argument("--moe-z-offsets-cm", default="-2,-1,0,1")
     parser.add_argument("--moe-outlier-threshold", type=float, default=0.014)
     parser.add_argument("--moe-obb-mode", choices=("advanced", "pca"), default="advanced")
     parser.add_argument("--moe-skip-obb-rule", choices=("auto", "never"), default="never")
     parser.add_argument("--moe-obb-density", choices=("sparse", "dense", "dense-topandside"), default="dense")
-    parser.add_argument("--moe-obb-position-spacing-cm", type=float, default=1.0)
+    parser.add_argument("--moe-obb-position-spacing-cm", type=float, default=0.7)
 
     # 3. Collision Filtering & Scene Point Limits
     parser.add_argument("--collision-threshold", type=float, default=DEFAULT_COLLISION_THRESHOLD_M, help="Min gripper-to-scene distance (m).")
@@ -420,16 +421,25 @@ def visualize_frame_and_grasps(
             order = order[:max_visualized_grasps]
             score_colors = get_color_from_score(scores, use_255_scale=True)
             for rank, grasp_index in enumerate(order):
+                grasp_base_planner = camera_to_planner @ grasps[grasp_index] @ tcp_to_base
                 visualize_x_grasp(
                     vis,
                     f"{prefix}/grasps/{rank:03d}",
-                    camera_to_planner @ grasps[grasp_index] @ tcp_to_base,
+                    grasp_base_planner,
                     color=(
                         [0, 100, 255] if rank == 0 else score_colors[grasp_index].tolist()
                     ),
                     gripper_info=gripper,
                     linewidth=4.0 if rank == 0 else 1.5,
                 )
+                if rank == 0 and getattr(gripper, "collision_mesh", None) is not None:
+                    visualize_mesh(
+                        vis,
+                        f"{prefix}/selected_grasp_mesh",
+                        gripper.collision_mesh,
+                        color=[0, 100, 255],
+                        transform=grasp_base_planner,
+                    )
 
         if len(rejected_grasps) > 0:
             rejected_scores = np.asarray(rejected_scores)
@@ -510,6 +520,10 @@ def main(args=None):
     obj_pcs, obj_scores, obj_masks = segment_frame_to_point_clouds(
         sam_model, color_image, filtered_depth, keep_mask, intrinsics, depth_scale, device, args.min_object_points
     )
+    if args.scene_mode == "bin":
+        obj_pcs, obj_scores, obj_masks = filter_bin_background_objects(
+            obj_pcs, obj_scores, obj_masks, scene_geometry, keep_mask, cam_to_planner
+        )
     print(f"Segmented {len(obj_pcs)} object(s) in this frame.")
 
     # 6. Grasp estimation pipeline execution (collisions against filtered depth + sampled bin)

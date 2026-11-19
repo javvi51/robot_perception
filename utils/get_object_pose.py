@@ -12,9 +12,9 @@ from scene_filters import apply_table_filter, detect_bin_walls, remove_bottom_re
 SCENE_MODES = ("table", "bin")
 RANSAC_DISTANCE_THRESHOLD_M = 0.005
 BOTTOM_CROP_FRACTION = 0.20
-FASTSAM_DEFAULT_MODEL = "FastSAM-s.pt"
+FASTSAM_DEFAULT_MODEL = "FastSAM.pt"
 FASTSAM_IMGSZ = 1024
-FASTSAM_CONF = 0.82
+FASTSAM_CONF = 0.7
 FASTSAM_IOU = 0.9
 FASTSAM_MIN_SEED_OVERLAP = 0.20
 SCRIPT_DIR = Path(__file__).resolve().parent

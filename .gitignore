@@ -33,7 +33,7 @@ mcp/
 
 # External dependencies cloned at runtime
 ext/*
-
+assets/robotiq_hande_thin
 # end2end: generated merged robot URDFs/configs + run outputs (not committed)
 end2end/curobo_assets/
 end2end/runs/

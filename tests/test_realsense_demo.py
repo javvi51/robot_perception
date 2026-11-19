@@ -525,13 +525,15 @@ def test_perception_service_bin_picking_dispatches_and_returns_top_object_grasps
         ),
     )
     monkeypatch.setattr(perception, "camera_to_planner_transform", lambda *a, **kw: np.eye(4))
+    obj_mask = np.zeros((4, 4), dtype=bool)
+    obj_mask[0, :2] = True
     monkeypatch.setattr(
         perception,
         "segment_frame_to_point_clouds",
         lambda *a, **kw: (
             [np.ones((10, 3), dtype=np.float32), np.ones((10, 3), dtype=np.float32) * 2],
             [0.92, 0.75],
-            [np.ones((4, 4), dtype=bool), np.ones((4, 4), dtype=bool)],
+            [obj_mask, obj_mask],
         ),
     )
     monkeypatch.setattr(
@@ -778,6 +780,100 @@ def test_perception_service_pull_bin_returns_tcp_latch_pose(monkeypatch):
     np.testing.assert_allclose(response["tag_xyzrxryrz"][:3], [0.15, -0.20, 0.80], atol=1e-6)
     np.testing.assert_allclose(response["bin_center_xyzrxryrz"][:3], [0.3, -0.1, 1.0], atol=1e-6)
     np.testing.assert_allclose(np.asarray(response["bin_center_pose"])[:3, :3], np.diag([1.0, -1.0, -1.0]), atol=1e-6)
+
+
+def test_realsense_demo_bin_mode_filters_bin_background_objects(monkeypatch):
+    from unittest.mock import MagicMock
+
+    args = SimpleNamespace(
+        scene_mode="bin",
+        part=None,
+        fastsam_model="FastSAM-s.pt",
+        ffs_model=None,
+        emitter=True,
+        num_grasps=10,
+        min_object_points=10,
+        num_collision_samples=10,
+        max_scene_points=100,
+        num_bin_points=8,
+        collision_threshold=0.02,
+        no_visualization=True,
+    )
+
+    monkeypatch.setattr(realsense_demo, "FastSAM", lambda *a, **kw: MagicMock())
+    monkeypatch.setattr(realsense_demo, "FastFoundationStereo", lambda *a, **kw: MagicMock())
+    monkeypatch.setattr(realsense_demo, "create_grasp_sampler", lambda *a, **kw: MagicMock())
+
+    fake_intr = SimpleNamespace(width=4, height=4, fx=100.0, fy=100.0, ppx=2.0, ppy=2.0, coeffs=[0.0] * 5)
+    fake_profile = MagicMock()
+    fake_profile.get_device.return_value.first_depth_sensor.return_value.supports.return_value = False
+    fake_profile.get_stream.return_value.as_video_stream_profile.return_value.get_intrinsics.return_value = fake_intr
+    fake_profile.get_stream.return_value.as_video_stream_profile.return_value.get_extrinsics_to.return_value = SimpleNamespace(
+        rotation=np.eye(3, dtype=np.float32).ravel().tolist(),
+        translation=[0.05, 0.0, 0.0],
+    )
+    fake_frames = MagicMock()
+    fake_frames.get_color_frame.return_value.get_data.return_value = np.zeros((4, 4, 3), dtype=np.uint8)
+    fake_frames.get_infrared_frame.return_value.get_data.return_value = np.zeros((4, 4), dtype=np.uint8)
+    fake_pipeline = MagicMock()
+    fake_pipeline.start.return_value = fake_profile
+    fake_pipeline.wait_for_frames.return_value = fake_frames
+    monkeypatch.setattr(realsense_demo.rs, "pipeline", lambda: fake_pipeline)
+    monkeypatch.setattr(realsense_demo.rs, "config", lambda: MagicMock())
+    monkeypatch.setattr(realsense_demo, "ffs_depth_from_stereo", lambda *a, **kw: np.ones((4, 4), dtype=np.float32))
+    monkeypatch.setattr(realsense_demo, "align_depth_to_color", lambda *a, **kw: np.ones((4, 4), dtype=np.float32))
+
+    vertices_camera = np.array(
+        [
+            [0.0, 0.0, 0.5],
+            [0.4, 0.0, 0.5],
+            [0.4, 0.2, 0.5],
+            [0.0, 0.2, 0.5],
+            [0.0, 0.0, 0.7],
+            [0.4, 0.0, 0.7],
+            [0.4, 0.2, 0.7],
+            [0.0, 0.2, 0.7],
+        ],
+        dtype=np.float64,
+    )
+    scene_geometry = {
+        "vertices_camera": vertices_camera,
+        "faces": np.array([[0, 1, 2]]),
+        "z_axis_camera": np.array([0.0, 0.0, -1.0]),
+    }
+    keep_mask = np.ones((4, 4), dtype=bool)
+    monkeypatch.setattr(
+        realsense_demo,
+        "filter_scene_frame",
+        lambda *a, **kw: (np.zeros((4, 4, 3), dtype=np.uint8), np.ones((4, 4), dtype=np.float32), keep_mask, scene_geometry),
+    )
+
+    bg_mask = np.ones((4, 4), dtype=bool)
+    part_mask = np.zeros((4, 4), dtype=bool)
+    part_mask[0, :2] = True
+    monkeypatch.setattr(
+        realsense_demo,
+        "segment_frame_to_point_clouds",
+        lambda *a, **kw: (
+            [np.ones((10, 3), dtype=np.float32), np.ones((10, 3), dtype=np.float32) * 0.1],
+            [0.95, 0.85],
+            [bg_mask, part_mask],
+        ),
+    )
+    monkeypatch.setattr(realsense_demo, "sample_bin_collision_points", lambda *a, **kw: np.zeros((8, 3), dtype=np.float32))
+
+    passed_pcs = []
+    monkeypatch.setattr(
+        realsense_demo,
+        "run_grasp_estimation",
+        lambda obj_pcs, *a, **kw: (passed_pcs.extend(obj_pcs) or []),
+    )
+
+    realsense_demo.main(args)
+
+    assert len(passed_pcs) == 1
+    np.testing.assert_allclose(passed_pcs[0], np.ones((10, 3), dtype=np.float32) * 0.1)
+
 
 
 
