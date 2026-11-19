@@ -1,0 +1,52 @@
+# Created by blender-openplx exporter
+import @"part_c.obj" as ExportedMeshes.part_c.Root
+import @"shared_part_c_1721c9_basecolor.png" as ExportedTextures.shared_part_c_1721c9_basecolor
+import @"shared_part_c_1721c9_roughness.png" as ExportedTextures.shared_part_c_1721c9_roughness
+import @"shared_part_c_1721c9_metallic.png" as ExportedTextures.shared_part_c_1721c9_metallic
+
+const shared_part_c_1721c9_export is Visuals.Materials.Material:
+	with Visuals.Materials.SurfaceFeatures.BaseColor
+	with Visuals.Materials.SurfaceFeatures.Roughness
+	with Visuals.Materials.SurfaceFeatures.Metallic
+	base_color_map: ExportedTextures.shared_part_c_1721c9_basecolor
+	roughness_map: ExportedTextures.shared_part_c_1721c9_roughness
+	metallic_map: ExportedTextures.shared_part_c_1721c9_metallic
+
+trait part_cBody:
+	kinematics.local_transform.position: {-0.400000, 0.200000, 0.000000}
+	kinematics.local_transform.rotation: {0.000000, 0.000000, 0.000000, 1.000000}
+	visual_part_c is ExportedMeshes.part_c.Root with Visuals.Materials.VisualMaterialOverrideTrait:
+		material_override: shared_part_c_1721c9_export
+		local_transform.position: {0.000000, 0.000000, 0.000000}
+		local_transform.rotation: {0.000000, 0.000000, 0.000000, 1.000000}
+		scale: {1.000000, 1.000000, 1.000000}
+	geometry_part_c_collision_001 is Physics3D.Geometries.Box:
+		local_transform.position: {0.033718, -0.098840, 0.013585}
+		local_transform.rotation: {-0.872335, -0.000000, -0.000000, 0.488909}
+		size: {0.029175, 0.029175, 0.050817}
+	geometry_part_c_collision_002 is Physics3D.Geometries.Box:
+		local_transform.position: {-0.053402, 0.093585, 0.018401}
+		local_transform.rotation: {-0.872335, -0.000000, -0.000000, 0.488909}
+		size: {0.029175, 0.036997, 0.029175}
+	geometry_part_c_collision_003 is Physics3D.Geometries.Box:
+		local_transform.position: {0.033718, -0.055404, -0.012993}
+		local_transform.rotation: {-0.872335, -0.000000, -0.000000, 0.488909}
+		size: {0.015429, 0.015429, 0.050817}
+	geometry_part_c_collision_004 is Physics3D.Geometries.Box:
+		local_transform.position: {0.022663, -0.005951, -0.012702}
+		local_transform.rotation: {-0.580295, -0.098824, 0.135715, 0.796915}
+		size: {0.015429, 0.015429, 0.050817}
+	geometry_part_c_collision_005 is Physics3D.Geometries.Box:
+		local_transform.position: {-0.003146, 0.039721, -0.013284}
+		local_transform.rotation: {-0.786802, -0.298719, 0.191705, 0.504934}
+		size: {0.015429, 0.015429, 0.050817}
+	geometry_part_c_collision_006 is Physics3D.Geometries.Box:
+		local_transform.position: {-0.036099, 0.070965, -0.009851}
+		local_transform.rotation: {-0.306609, -0.404270, -0.145953, 0.849267}
+		size: {0.015429, 0.015429, 0.050817}
+	inertia.mass: 0.20000000298023224
+
+part_c is Physics3D.System:
+	part_c is Physics3D.Bodies.RigidBody with part_cBody
+	collision_group is Simulation.CollisionGroup:
+		bodies: [part_c]
