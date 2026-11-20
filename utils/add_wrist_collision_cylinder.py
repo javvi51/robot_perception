@@ -26,7 +26,7 @@ def add_wrist_cylinder(
     camera_radius: float = 0.015,
     camera_length: float = 0.09,
     camera_x_offset: float = 0.0,
-    camera_y_offset: float = -0.06,
+    camera_y_offset: float = 0.06,
     camera_z_offset: float = 0.0,
     include_visual: bool = False,
 ):
@@ -98,7 +98,7 @@ def parse_args():
     parser.add_argument("--camera-radius", type=float, default=0.015, help="Camera cylinder radius in meters (default: 0.015 m).")
     parser.add_argument("--camera-length", type=float, default=0.09, help="Camera cylinder length along X in meters (default: 0.09 m).")
     parser.add_argument("--camera-x-offset", type=float, default=0.0, help="Camera center X offset in meters (default: 0.0 m).")
-    parser.add_argument("--camera-y-offset", type=float, default=-0.06, help="Camera center Y offset in meters (default: -0.06 m).")
+    parser.add_argument("--camera-y-offset", type=float, default=0.06, help="Camera center Y offset in meters (default: 0.06 m).")
     parser.add_argument("--camera-z-offset", type=float, default=0.0, help="Camera center Z offset from flange in meters (default: 0.0 m).")
     parser.add_argument("--include-visual", action="store_true", help="Also append the cylinders to vis_mesh.obj.")
     return parser.parse_args()

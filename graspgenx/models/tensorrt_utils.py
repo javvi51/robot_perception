@@ -21,10 +21,11 @@ run only once per inference. See ``tensorrt.md`` for the full rationale.
 from __future__ import annotations
 
 import hashlib
+import io
 import os
 import re
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -34,7 +35,7 @@ from graspgenx.utils.logging_config import get_logger
 logger = get_logger(__name__)
 
 
-def tensorrt_available() -> bool:
+def torch_tensorrt_available() -> bool:
     """Return True if Torch-TensorRT can be imported in this environment."""
     try:
         import torch_tensorrt  # noqa: F401
@@ -42,6 +43,176 @@ def tensorrt_available() -> bool:
         return True
     except Exception:  # pragma: no cover - depends on optional install
         return False
+
+
+def native_tensorrt_available() -> bool:
+    """Return True if the native NVIDIA TensorRT Python package can be imported."""
+    try:
+        import tensorrt  # noqa: F401
+
+        return True
+    except Exception:  # pragma: no cover - depends on optional install
+        return False
+
+
+def tensorrt_available() -> bool:
+    """Return True if either Torch-TensorRT or native TensorRT is available."""
+    return torch_tensorrt_available() or native_tensorrt_available()
+
+
+_TRT_DTYPE_TO_TORCH = {}
+
+
+def _trt_dtype_to_torch(trt_dtype):
+    import tensorrt as trt
+
+    if not _TRT_DTYPE_TO_TORCH:
+        _TRT_DTYPE_TO_TORCH.update(
+            {
+                trt.DataType.FLOAT: torch.float32,
+                trt.DataType.HALF: torch.float16,
+                trt.DataType.INT32: torch.int32,
+                trt.DataType.INT64: torch.int64,
+                trt.DataType.BOOL: torch.bool,
+            }
+        )
+    return _TRT_DTYPE_TO_TORCH[trt_dtype]
+
+
+class _NativeTRTRunner(nn.Module):
+    """Zero-copy PyTorch CUDA wrapper around a native TensorRT 10.x ICudaEngine."""
+
+    def __init__(self, serialized_engine: bytes):
+        super().__init__()
+        import tensorrt as trt
+
+        self._logger = trt.Logger(trt.Logger.WARNING)
+        self._runtime = trt.Runtime(self._logger)
+        self._engine = self._runtime.deserialize_cuda_engine(serialized_engine)
+        if self._engine is None:
+            raise RuntimeError("Failed to deserialize TensorRT engine.")
+        self._context = self._engine.create_execution_context()
+        self._stream = None
+        self.input_names = []
+        self.output_names = []
+        self.input_dtypes = {}
+        self.output_dtypes = {}
+        for i in range(self._engine.num_io_tensors):
+            name = self._engine.get_tensor_name(i)
+            mode = self._engine.get_tensor_mode(name)
+            dtype = _trt_dtype_to_torch(self._engine.get_tensor_dtype(name))
+            if mode == trt.TensorIOMode.INPUT:
+                self.input_names.append(name)
+                self.input_dtypes[name] = dtype
+            else:
+                self.output_names.append(name)
+                self.output_dtypes[name] = dtype
+
+    def forward(self, *inputs):
+        device = inputs[0].device
+        keep_alive = []
+        for name, tensor in zip(self.input_names, inputs):
+            t = tensor.to(device=device, dtype=self.input_dtypes[name]).contiguous()
+            keep_alive.append(t)
+            self._context.set_input_shape(name, tuple(t.shape))
+            self._context.set_tensor_address(name, int(t.data_ptr()))
+
+        outputs = []
+        for name in self.output_names:
+            shape = tuple(self._context.get_tensor_shape(name))
+            out = torch.empty(shape, dtype=self.output_dtypes[name], device=device)
+            outputs.append(out)
+            self._context.set_tensor_address(name, int(out.data_ptr()))
+
+        current_stream = torch.cuda.current_stream(device)
+        if self._stream is None or self._stream.device != device:
+            self._stream = torch.cuda.Stream(device=device)
+        self._stream.wait_stream(current_stream)
+        if not self._context.execute_async_v3(self._stream.cuda_stream):
+            raise RuntimeError("TensorRT execute_async_v3 failed.")
+        current_stream.wait_stream(self._stream)
+        return outputs[0] if len(outputs) == 1 else tuple(outputs)
+
+
+def _native_engine_path(component: str, cfg_sig: str, engine_cache_dir: Optional[str]):
+    if engine_cache_dir is None:
+        return None
+    fname = f"graspgenx_{component}_{machine_key()}_{cfg_sig}_native.plan"
+    return os.path.join(engine_cache_dir, fname)
+
+
+def _compile_native_trt(
+    module: nn.Module,
+    *,
+    example_inputs: Tuple[torch.Tensor, ...],
+    input_names: Sequence[str],
+    shape_profiles: Sequence[Tuple[Sequence[int], Sequence[int], Sequence[int]]],
+    precision: str,
+    label: str,
+    plan_path: Optional[str],
+) -> _NativeTRTRunner:
+    """Export ``module`` to ONNX in memory and build/cache a native TensorRT 10.x engine."""
+    if plan_path is not None and os.path.exists(plan_path):
+        try:
+            with open(plan_path, "rb") as f:
+                runner = _NativeTRTRunner(f.read())
+            logger.info(f"Loaded cached native TensorRT engine from {plan_path}")
+            return runner
+        except Exception as e:
+            logger.warning(f"Could not load cached native TRT engine {plan_path} ({e}); rebuilding.")
+
+    import tensorrt as trt
+
+    onnx_buf = io.BytesIO()
+    dynamic_axes = {name: {0: "batch"} for name in input_names}
+    dynamic_axes["output"] = {0: "batch"}
+    with torch.no_grad():
+        torch.onnx.export(
+            module,
+            example_inputs,
+            onnx_buf,
+            input_names=list(input_names),
+            output_names=["output"],
+            dynamic_axes=dynamic_axes,
+            opset_version=17,
+            do_constant_folding=True,
+            dynamo=False,
+        )
+
+    trt_logger = trt.Logger(trt.Logger.WARNING)
+    builder = trt.Builder(trt_logger)
+    network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.EXPLICIT_BATCH))
+    parser = trt.OnnxParser(network, trt_logger)
+    if not parser.parse(onnx_buf.getvalue()):
+        errs = "; ".join(str(parser.get_error(i)) for i in range(parser.num_errors))
+        raise RuntimeError(f"ONNX parse failed for {label}: {errs}")
+
+    config = builder.create_builder_config()
+    config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 1 << 30)  # 1 GiB
+    if precision == "fp16" and builder.platform_has_fast_fp16:
+        config.set_flag(trt.BuilderFlag.FP16)
+
+    profile = builder.create_optimization_profile()
+    for name, (min_s, opt_s, max_s) in zip(input_names, shape_profiles):
+        profile.set_shape(name, tuple(min_s), tuple(opt_s), tuple(max_s))
+    config.add_optimization_profile(profile)
+
+    logger.info(f"Building native TensorRT {trt.__version__} engine for {label} (precision={precision})...")
+    serialized = builder.build_serialized_network(network, config)
+    if serialized is None:
+        raise RuntimeError(f"TensorRT failed to build serialized engine for {label}.")
+    plan_bytes = bytes(serialized)
+
+    if plan_path is not None:
+        try:
+            os.makedirs(os.path.dirname(plan_path), exist_ok=True)
+            with open(plan_path, "wb") as f:
+                f.write(plan_bytes)
+            logger.info(f"Cached native TensorRT engine to {plan_path}")
+        except Exception as e:
+            logger.warning(f"Could not cache native TRT engine to {plan_path} ({e}).")
+
+    return _NativeTRTRunner(plan_bytes)
 
 
 # ── Engine caching ──────────────────────────────────────────────────────────
@@ -233,13 +404,31 @@ def compile_mlp(
     if not tensorrt_available():
         return TensorRTModule(module, None, min_batch, max_batch)
 
-    import torch_tensorrt
-
     module = module.to(device).eval()
 
     cfg_sig = _cfg_signature(
         label, in_dim=in_dim, mn=min_batch, opt=opt_batch, mx=max_batch, prec=precision
     )
+
+    if not torch_tensorrt_available():
+        plan_path = _native_engine_path(label.replace(".", "_"), cfg_sig, engine_cache_dir)
+        try:
+            runner = _compile_native_trt(
+                module,
+                example_inputs=(torch.randn(opt_batch, in_dim, device=device),),
+                input_names=("x",),
+                shape_profiles=(([min_batch, in_dim], [opt_batch, in_dim], [max_batch, in_dim]),),
+                precision=precision,
+                label=label,
+                plan_path=plan_path,
+            )
+            return TensorRTModule(module, runner, min_batch, max_batch)
+        except Exception as e:
+            logger.warning(f"Native TensorRT compilation of {label} failed ({e}); using eager.")
+            return TensorRTModule(module, None, min_batch, max_batch)
+
+    import torch_tensorrt
+
     path = _engine_path(label.replace(".", "_"), cfg_sig, engine_cache_dir)
     cached = _load_cached_engine(path)
     if cached is not None:
@@ -306,12 +495,10 @@ def compile_diffusion_head(
     """
     if not tensorrt_available():
         logger.warning(
-            "torch_tensorrt not available; install the 'tensorrt' extra. "
+            "Neither torch_tensorrt nor native tensorrt is available. "
             "Running the diffusion head in eager mode."
         )
         return TensorRTDiffusionHead(head, None, min_batch, max_batch)
-
-    import torch_tensorrt
 
     head = head.to(device).eval()
 
@@ -324,6 +511,36 @@ def compile_diffusion_head(
         mx=max_batch,
         prec=precision,
     )
+
+    if not torch_tensorrt_available():
+        plan_path = _native_engine_path("diffusion_head", cfg_sig, engine_cache_dir)
+        try:
+            runner = _compile_native_trt(
+                head,
+                example_inputs=(
+                    torch.randn(opt_batch, obs_dim, device=device),
+                    torch.full((opt_batch,), 0.0, device=device),
+                    torch.randn(opt_batch, sample_dim, device=device),
+                ),
+                input_names=("observation_embedding", "timesteps", "sample"),
+                shape_profiles=(
+                    ([min_batch, obs_dim], [opt_batch, obs_dim], [max_batch, obs_dim]),
+                    ([min_batch], [opt_batch], [max_batch]),
+                    ([min_batch, sample_dim], [opt_batch, sample_dim], [max_batch, sample_dim]),
+                ),
+                precision=precision,
+                label="diffusion_head",
+                plan_path=plan_path,
+            )
+            return TensorRTDiffusionHead(head, runner, min_batch, max_batch)
+        except Exception as e:
+            logger.warning(
+                f"Native TensorRT compilation of diffusion_head failed ({e}); running in eager mode."
+            )
+            return TensorRTDiffusionHead(head, None, min_batch, max_batch)
+
+    import torch_tensorrt
+
     path = _engine_path("diffusion_head", cfg_sig, engine_cache_dir)
     cached = _load_cached_engine(path)
     if cached is not None:
@@ -392,7 +609,7 @@ def compile_encoder_graphbreak_tolerant(encoder: nn.Module):
     unavailable. Never raises — suppress_errors keeps unconvertible regions in
     eager PyTorch.
     """
-    if not tensorrt_available():
+    if not torch_tensorrt_available():
         return encoder
     import torch._dynamo
 
@@ -437,7 +654,7 @@ def accelerate_sampler(
     caching (compile in-memory only).
     """
     if not tensorrt_available():
-        logger.warning("TensorRT requested but torch_tensorrt is not installed.")
+        logger.warning("TensorRT requested but neither torch_tensorrt nor tensorrt is installed.")
         return False
 
     try:

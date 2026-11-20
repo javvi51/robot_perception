@@ -29,6 +29,7 @@ from utils.scene_filters import (
     detect_bin_walls,
     ffs_depth_from_stereo,
     filter_bin_background_objects,
+    project_unsegmented_to_bin_floor,
     remove_bottom_region,
     segment_valid_objects,
 )
@@ -44,10 +45,12 @@ FASTSAM_MIN_SEED_OVERLAP = 0.20
 DEFAULT_NUM_GRASPS = 300
 DEFAULT_GRASP_THRESHOLD = 0.3
 MIN_OBJECT_POINTS = 100
-DEFAULT_COLLISION_THRESHOLD_M = 0.002
+DEFAULT_COLLISION_THRESHOLD_M = 0.004
 DEFAULT_NUM_COLLISION_SAMPLES = 2000
 DEFAULT_MAX_SCENE_POINTS = 8192
-DEFAULT_NUM_BIN_POINTS = 16384
+DEFAULT_NUM_BIN_POINTS = 12000
+DEFAULT_MIN_GRASP_OBJECT_POINTS = 5
+FLATTEN_HEIGHT=0.03
 
 def parse_args():
     """Parse command line arguments for FastSAM and GraspGenX execution."""
@@ -57,6 +60,7 @@ def parse_args():
     parser.add_argument("--scene-mode", choices=SCENE_MODES, default="bin", help="Scene filter before segmentation.")
     parser.add_argument("--part", default=None, help="Optional part name in bins.yaml to select the matching bin AprilTag.")
     parser.add_argument("--fastsam-model", default=FASTSAM_DEFAULT_MODEL, help="FastSAM model name or path.")
+    parser.add_argument("--depth", choices=("nvidia", "intel"), default="intel", help="Depth source: 'nvidia' (Fast-FoundationStereo) or 'intel' (RealSense native depth).")
     parser.add_argument("--ffs-model", type=Path, default=None, help="Optional Fast-FoundationStereo ONNX path.")
     parser.add_argument("--emitter", action=argparse.BooleanOptionalAction, default=True, help="Enable RealSense IR emitter.")
     parser.add_argument("--gripper-name", default="robotiq_hande_ext", help="Gripper asset name.")
@@ -70,13 +74,13 @@ def parse_args():
     parser.add_argument("--grasp-threshold", type=float, default=DEFAULT_GRASP_THRESHOLD)
     parser.add_argument("--num-grasps", type=int, default=DEFAULT_NUM_GRASPS)
     parser.add_argument("--topk-num-grasps", type=int, default=-1)
-    parser.add_argument("--moe-num-yaws", type=int, default=36)
-    parser.add_argument("--moe-z-offsets-cm", default="-2,-1,0,1")
+    parser.add_argument("--moe-num-yaws", type=int, default=18)
+    parser.add_argument("--moe-z-offsets-cm", default="-2,-1")
     parser.add_argument("--moe-outlier-threshold", type=float, default=0.014)
     parser.add_argument("--moe-obb-mode", choices=("advanced", "pca"), default="advanced")
     parser.add_argument("--moe-skip-obb-rule", choices=("auto", "never"), default="never")
     parser.add_argument("--moe-obb-density", choices=("sparse", "dense", "dense-topandside"), default="dense")
-    parser.add_argument("--moe-obb-position-spacing-cm", type=float, default=0.7)
+    parser.add_argument("--moe-obb-position-spacing-cm", type=float, default=1.2)
 
     # 3. Collision Filtering & Scene Point Limits
     parser.add_argument("--collision-threshold", type=float, default=DEFAULT_COLLISION_THRESHOLD_M, help="Min gripper-to-scene distance (m).")
@@ -251,6 +255,41 @@ def transform_obb(obb, transform):
     if obb is None: return None
     return {**obb, "center": transform[:3, :3] @ obb["center"] + transform[:3, 3], "R": transform[:3, :3] @ obb["R"]}
 
+
+def filter_grasps_containing_object(object_pc, grasp_poses, grasp_volume, min_points=DEFAULT_MIN_GRASP_OBJECT_POINTS):
+    """Return a boolean mask of grasps whose open fingertip grasp_volume contains at least min_points of object_pc."""
+    n_grasps = len(grasp_poses)
+    if n_grasps == 0:
+        return np.zeros((0,), dtype=bool)
+    if grasp_volume is None or len(object_pc) == 0 or min_points <= 0:
+        return np.ones((n_grasps,), dtype=bool)
+
+    vmin = np.asarray(grasp_volume[0], dtype=np.float32).reshape(1, 1, 3)
+    vmax = np.asarray(grasp_volume[1], dtype=np.float32).reshape(1, 1, 3)
+    pts = np.asarray(object_pc, dtype=np.float32)
+    poses = np.asarray(grasp_poses, dtype=np.float32)
+    required = min(int(min_points), len(pts))
+
+    keep = np.zeros((n_grasps,), dtype=bool)
+    chunk_size = 64
+    for start in range(0, n_grasps, chunk_size):
+        end = min(start + chunk_size, n_grasps)
+        R = poses[start:end, :3, :3]          # (B, 3, 3)
+        t = poses[start:end, :3, 3][:, None, :]  # (B, 1, 3)
+        # Transform planner-frame object points into each grasp's local gripper base frame
+        local_pts = np.einsum("bni,bij->bnj", pts[None, :, :] - t, R)
+        in_box = np.all((local_pts >= vmin) & (local_pts <= vmax), axis=-1)
+        keep[start:end] = in_box.sum(axis=-1) >= required
+    return keep
+
+
+def filter_grasps_from_above(grasp_poses, max_approach_z=0.0):
+    """Reject grasps approaching from below (in Z-up planner frame, top-down grasps have approach Z <= 0)."""
+    if len(grasp_poses) == 0:
+        return np.zeros((0,), dtype=bool)
+    approach_z = np.asarray(grasp_poses, dtype=np.float32)[:, 2, 2]
+    return approach_z <= float(max_approach_z)
+
 def create_grasp_sampler(args):
     """Load GraspGenX checkpoints, assets, and gripper configuration."""
     ckpt_root = args.checkpoints or get_checkpoints_version_dir()
@@ -260,7 +299,7 @@ def create_grasp_sampler(args):
     print(f"Loading gripper: {args.gripper_name}")
     return GraspGenXSampler(model_cfg, args.gripper_name, assets_dir=str(assets_dir), use_tensorrt=args.tensorrt, tensorrt_precision=args.tensorrt_precision)
 
-def run_grasp_estimation(object_point_clouds, object_masks, filtered_depth, intrinsics, depth_scale, camera_to_planner, grasp_sampler, args, bin_collision_points=None, object_scores=None):
+def run_grasp_estimation(object_point_clouds, object_masks, filtered_depth, intrinsics, depth_scale, camera_to_planner, grasp_sampler, args, bin_collision_points=None, object_scores=None, gripper_surface_points=None):
     """Run GraspGenX starting from the highest-confidence FastSAM object, falling back to the
     next object only if no collision-free grasp is found."""
     if not object_point_clouds:
@@ -272,15 +311,24 @@ def run_grasp_estimation(object_point_clouds, object_masks, filtered_depth, intr
     else:
         order = range(len(object_point_clouds))
 
-    # 1. Prepare gripper collision surface and static scene/bin points
+    # 1. Prepare gripper collision surface and static scene/bin points once for all candidate objects
     gripper = grasp_sampler.get_gripper_info()
     tool_tcp = getattr(gripper, "tool_tcp_transform", None)
     tool_tcp = np.eye(4, dtype=np.float32) if tool_tcp is None else np.asarray(tool_tcp, dtype=np.float32)
-    sampled_surface, _ = trimesh.sample.sample_surface(gripper.collision_mesh, args.num_collision_samples)
-    gripper_surface_points = np.asarray(sampled_surface, dtype=np.float32)
+    if gripper_surface_points is None:
+        sampled_surface, _ = trimesh.sample.sample_surface(gripper.collision_mesh, args.num_collision_samples)
+        gripper_surface_points = np.asarray(sampled_surface, dtype=np.float32)
+    grasp_volume = getattr(gripper, "grasp_volume", None)
+
     filtered_valid_mask = np.isfinite(filtered_depth) & (filtered_depth > 0)
     if bin_collision_points is None:
         bin_collision_points = np.empty((0, 3), dtype=np.float32)
+    collision_scene = depth_mask_to_point_cloud(filtered_depth, filtered_valid_mask, intrinsics, depth_scale)
+    collision_scene = transform_point_cloud(collision_scene, camera_to_planner)
+    if len(collision_scene) > args.max_scene_points:
+        collision_scene = collision_scene[np.random.choice(len(collision_scene), args.max_scene_points, replace=False)]
+    collision_scene = np.concatenate((collision_scene, bin_collision_points), axis=0)
+
     camera_from_planner = np.linalg.inv(camera_to_planner)
 
     empty_entry = (np.empty((0, 4, 4), dtype=np.float32), np.empty((0,), dtype=np.float32), [], None)
@@ -288,9 +336,10 @@ def run_grasp_estimation(object_point_clouds, object_masks, filtered_depth, intr
 
     # 2. Try objects in descending FastSAM confidence order and stop at the first with valid grasps
     for idx in order:
-        point_cloud, mask = object_point_clouds[idx], object_masks[idx]
+        point_cloud = object_point_clouds[idx]
+        object_pc_planner = transform_point_cloud(point_cloud, camera_to_planner)
         grasps, scores, tags, obb = run_planner_on_batch(
-            [transform_point_cloud(point_cloud, camera_to_planner)],
+            [object_pc_planner],
             grasp_sampler, planner=args.planner, grasp_threshold=args.grasp_threshold,
             num_grasps=args.num_grasps, topk_num_grasps=args.topk_num_grasps,
             moe_num_yaws=args.moe_num_yaws, moe_z_offsets_cm=tuple(float(v) for v in args.moe_z_offsets_cm.split(",")),
@@ -299,24 +348,29 @@ def run_grasp_estimation(object_point_clouds, object_masks, filtered_depth, intr
             moe_obb_position_spacing_cm=args.moe_obb_position_spacing_cm,
         )[0]
 
-        collision_scene = depth_mask_to_point_cloud(filtered_depth, filtered_valid_mask & ~mask, intrinsics, depth_scale)
-        collision_scene = transform_point_cloud(collision_scene, camera_to_planner)
-
-        if len(collision_scene) > args.max_scene_points:
-            collision_scene = collision_scene[np.random.choice(len(collision_scene), args.max_scene_points, replace=False)]
-        num_depth_points = len(collision_scene)
-        collision_scene = np.concatenate((collision_scene, bin_collision_points), axis=0)
-
-        print(f"Collision scene: {len(collision_scene)} points ({num_depth_points} filtered depth + {len(bin_collision_points)} synthetic bin).")
-
-        collision_free = filter_colliding_grasps(
-            scene_pc=collision_scene, grasp_poses=grasps,
-            collision_threshold=args.collision_threshold, gripper_surface_points=gripper_surface_points
+        # Run cheap geometric filters first so upward/floating grasps skip the expensive collision check
+        from_above = filter_grasps_from_above(grasps)
+        contains_object = filter_grasps_containing_object(
+            object_pc_planner, grasps, grasp_volume
         )
+        prefilter = from_above & contains_object
+        dropped_below = int(np.count_nonzero(~from_above))
+        dropped_empty = int(np.count_nonzero(from_above & ~contains_object))
 
-        rejected_grasps, rejected_scores = grasps[~collision_free], scores[~collision_free]
-        grasps, scores = grasps[collision_free], scores[collision_free]
-        tags = [t for t, keep in zip(tags, collision_free) if keep]
+        collision_free = np.zeros((len(grasps),), dtype=bool)
+        if np.any(prefilter):
+            collision_free[prefilter] = filter_colliding_grasps(
+                scene_pc=collision_scene,
+                grasp_poses=grasps[prefilter],
+                collision_threshold=args.collision_threshold,
+                gripper_surface_points=gripper_surface_points,
+            )
+        valid_grasps = prefilter & collision_free
+        dropped_collision = int(np.count_nonzero(prefilter & ~collision_free))
+
+        rejected_grasps, rejected_scores = grasps[~valid_grasps], scores[~valid_grasps]
+        grasps, scores = grasps[valid_grasps], scores[valid_grasps]
+        tags = [t for t, keep in zip(tags, valid_grasps) if keep]
         camera_grasps = transform_poses(grasps @ tool_tcp, camera_from_planner)
         camera_rejected_grasps = transform_poses(rejected_grasps @ tool_tcp, camera_from_planner)
         results[idx] = (
@@ -328,12 +382,8 @@ def run_grasp_estimation(object_point_clouds, object_masks, filtered_depth, intr
             rejected_scores,
         )
 
-        print(f"Object {idx}: {len(point_cloud)} points | Collision-free grasps: {len(grasps)} (threshold={args.collision_threshold:.3f}m)")
         if len(grasps) > 0:
-            best_idx = int(np.argmax(scores))
-            print(f"  Best confidence: {scores[best_idx]:.4f}\n  Best grasp pose (camera frame):\n{np.array2string(results[idx][0][best_idx], precision=4, suppress_small=True)}")
             break
-        print(f"  No collision-free grasp for object {idx}; falling back to next highest-confidence object.")
 
     return results
 
@@ -465,52 +515,92 @@ def main(args=None):
         raise ValueError("--collision-threshold must be nonnegative.")
 
     # 2. Initialize models and device
+    depth_source = getattr(args, "depth", "nvidia")
     device = "cuda:0" if torch.cuda.is_available() else "cpu"
-    print(f"FastSAM device: {device}")
+    print(f"FastSAM device: {device} | Depth source: {depth_source}")
     sam_model = FastSAM(args.fastsam_model)
-    ffs_model = FastFoundationStereo(onnx_path=getattr(args, "ffs_model", None))
+    ffs_model = FastFoundationStereo(onnx_path=getattr(args, "ffs_model", None)) if depth_source == "nvidia" else None
     grasp_sampler = create_grasp_sampler(args)
 
-    # 3. Configure RealSense RGB + stereo IR pipeline
+    # 3. Configure RealSense pipeline and capture metric depth (m)
+    t0 = time.perf_counter()
     pipeline, config = rs.pipeline(), rs.config()
     config.enable_stream(rs.stream.color, 1280, 720, rs.format.bgr8, 15)
-    config.enable_stream(rs.stream.infrared, 1, 1280, 720, rs.format.y8, 15)
-    config.enable_stream(rs.stream.infrared, 2, 1280, 720, rs.format.y8, 15)
-
-    # 4. Stream capture, warmup, and Fast-FoundationStereo depth prediction
-    profile = pipeline.start(config)
-    depth_sensor = profile.get_device().first_depth_sensor()
-    if depth_sensor.supports(rs.option.emitter_enabled):
-        depth_sensor.set_option(rs.option.emitter_enabled, 1.0 if getattr(args, "emitter", True) else 0.0)
-
-    color_profile = profile.get_stream(rs.stream.color).as_video_stream_profile()
-    ir1_profile = profile.get_stream(rs.stream.infrared, 1).as_video_stream_profile()
-    ir2_profile = profile.get_stream(rs.stream.infrared, 2).as_video_stream_profile()
-    intrinsics = color_profile.get_intrinsics()
-    ir_intrinsics = ir1_profile.get_intrinsics()
-    ir_to_color_extr = ir1_profile.get_extrinsics_to(color_profile)
-    baseline_m = abs(ir1_profile.get_extrinsics_to(ir2_profile).translation[0])
     depth_scale = 1.0
 
-    try:
-        for _ in range(30):
-            pipeline.wait_for_frames()
+    if depth_source == "intel":
+        config.enable_stream(rs.stream.depth, 1280, 720, rs.format.z16, 15)
+        temporal_filter = rs.temporal_filter()
+        temporal_filter.set_option(rs.option.filter_smooth_alpha, 0.4)
+        temporal_filter.set_option(rs.option.filter_smooth_delta, 20.0)
+        hole_filling_filter = rs.hole_filling_filter()
+        hole_filling_filter.set_option(rs.option.holes_fill, 2)
+        align = rs.align(rs.stream.color)
 
-        frames = pipeline.wait_for_frames()
-        c_frame = frames.get_color_frame()
-        ir1_frame, ir2_frame = frames.get_infrared_frame(1), frames.get_infrared_frame(2)
-        if not c_frame or not ir1_frame or not ir2_frame:
-            raise RuntimeError("RealSense camera failed to return a complete color + stereo IR frame.")
+        profile = pipeline.start(config)
+        depth_sensor = profile.get_device().first_depth_sensor()
+        if depth_sensor.supports(rs.option.emitter_enabled):
+            depth_sensor.set_option(rs.option.emitter_enabled, 1.0 if getattr(args, "emitter", True) else 0.0)
+        raw_depth_scale = depth_sensor.get_depth_scale()
+        intrinsics = profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
 
-        color_image = np.asanyarray(c_frame.get_data()).copy()
-        left_ir = np.asanyarray(ir1_frame.get_data()).copy()
-        right_ir = np.asanyarray(ir2_frame.get_data()).copy()
-        ir_depth = ffs_depth_from_stereo(ffs_model, left_ir, right_ir, ir_intrinsics, baseline_m)
-        depth_image = align_depth_to_color(ir_depth, ir_intrinsics, intrinsics, ir_to_color_extr)
-    finally:
-        pipeline.stop()
+        try:
+            for _ in range(30):
+                aligned_frames = align.process(pipeline.wait_for_frames())
+                d_frame = aligned_frames.get_depth_frame()
+                if d_frame:
+                    d_frame = temporal_filter.process(d_frame)
+                    hole_filling_filter.process(d_frame)
+
+            aligned_frames = align.process(pipeline.wait_for_frames())
+            c_frame = aligned_frames.get_color_frame()
+            d_frame = aligned_frames.get_depth_frame()
+            if not c_frame or not d_frame:
+                raise RuntimeError("RealSense camera failed to return aligned color + depth frames.")
+
+            d_frame = hole_filling_filter.process(temporal_filter.process(d_frame))
+            color_image = np.asanyarray(c_frame.get_data()).copy()
+            depth_image = np.asanyarray(d_frame.get_data()).astype(np.float32) * float(raw_depth_scale)
+        finally:
+            pipeline.stop()
+    else:
+        config.enable_stream(rs.stream.infrared, 1, 1280, 720, rs.format.y8, 15)
+        config.enable_stream(rs.stream.infrared, 2, 1280, 720, rs.format.y8, 15)
+
+        profile = pipeline.start(config)
+        depth_sensor = profile.get_device().first_depth_sensor()
+        if depth_sensor.supports(rs.option.emitter_enabled):
+            depth_sensor.set_option(rs.option.emitter_enabled, 1.0 if getattr(args, "emitter", True) else 0.0)
+
+        color_profile = profile.get_stream(rs.stream.color).as_video_stream_profile()
+        ir1_profile = profile.get_stream(rs.stream.infrared, 1).as_video_stream_profile()
+        ir2_profile = profile.get_stream(rs.stream.infrared, 2).as_video_stream_profile()
+        intrinsics = color_profile.get_intrinsics()
+        ir_intrinsics = ir1_profile.get_intrinsics()
+        ir_to_color_extr = ir1_profile.get_extrinsics_to(color_profile)
+        baseline_m = abs(ir1_profile.get_extrinsics_to(ir2_profile).translation[0])
+
+        try:
+            for _ in range(30):
+                pipeline.wait_for_frames()
+
+            frames = pipeline.wait_for_frames()
+            c_frame = frames.get_color_frame()
+            ir1_frame, ir2_frame = frames.get_infrared_frame(1), frames.get_infrared_frame(2)
+            if not c_frame or not ir1_frame or not ir2_frame:
+                raise RuntimeError("RealSense camera failed to return a complete color + stereo IR frame.")
+
+            color_image = np.asanyarray(c_frame.get_data()).copy()
+            left_ir = np.asanyarray(ir1_frame.get_data()).copy()
+            right_ir = np.asanyarray(ir2_frame.get_data()).copy()
+            ir_depth = ffs_depth_from_stereo(ffs_model, left_ir, right_ir, ir_intrinsics, baseline_m)
+            depth_image = align_depth_to_color(ir_depth, ir_intrinsics, intrinsics, ir_to_color_extr)
+        finally:
+            pipeline.stop()
+    capture_ms = (time.perf_counter() - t0) * 1000.0
 
     # 5. Scene filtering and object segmentation
+    t_sam = time.perf_counter()
     filtered_color, filtered_depth, keep_mask, scene_geometry = filter_scene_frame(
         color_image, depth_image, intrinsics, depth_scale, args.scene_mode,
         part_name=getattr(args, "part", None),
@@ -524,9 +614,13 @@ def main(args=None):
         obj_pcs, obj_scores, obj_masks = filter_bin_background_objects(
             obj_pcs, obj_scores, obj_masks, scene_geometry, keep_mask, cam_to_planner
         )
-    print(f"Segmented {len(obj_pcs)} object(s) in this frame.")
+        filtered_depth = project_unsegmented_to_bin_floor(
+            filtered_depth, obj_masks, scene_geometry, intrinsics, depth_scale,FLATTEN_HEIGHT
+        )
+    sam_ms = (time.perf_counter() - t_sam) * 1000.0
 
     # 6. Grasp estimation pipeline execution (collisions against filtered depth + sampled bin)
+    t_grasp = time.perf_counter()
     bin_collision_points = (
         sample_bin_collision_points(scene_geometry, cam_to_planner, args.num_bin_points)
         if args.scene_mode == "bin" and isinstance(scene_geometry, dict) and "faces" in scene_geometry
@@ -536,6 +630,12 @@ def main(args=None):
         obj_pcs, obj_masks, filtered_depth, intrinsics, depth_scale, cam_to_planner, grasp_sampler, args,
         bin_collision_points=bin_collision_points, object_scores=obj_scores
     )
+    grasp_ms = (time.perf_counter() - t_grasp) * 1000.0
+    total_ms = (time.perf_counter() - t0) * 1000.0
+    print(
+        f"Timing [ms] — capture: {capture_ms:.1f} | filter+fastsam: {sam_ms:.1f} | "
+        f"graspgenx: {grasp_ms:.1f} | total: {total_ms:.1f}"
+    )
 
     # 7. Optional Viser visualization server loop
     if not args.no_visualization:
@@ -543,8 +643,9 @@ def main(args=None):
             raise ValueError("Invalid viser port or max-visualized-grasps setting.")
         
         vis = create_visualizer(port=args.viser_port)
+        display_depth = np.where(keep_mask, filtered_depth, depth_image) if args.scene_mode == "bin" else depth_image
         visualize_frame_and_grasps(
-            vis, color_image, depth_image, intrinsics, depth_scale, cam_to_planner,
+            vis, color_image, display_depth, intrinsics, depth_scale, cam_to_planner,
             obj_pcs, grasp_results, grasp_sampler.get_gripper_info(), args.max_visualized_grasps,
             bin_collision_points=bin_collision_points
         )

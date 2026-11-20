@@ -1,4 +1,5 @@
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import sys
 import time
@@ -8,6 +9,7 @@ import cv2
 import numpy as np
 import pyrealsense2 as rs
 import torch
+import trimesh
 from ultralytics import FastSAM
 import yaml
 import zmq
@@ -16,6 +18,12 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from graspgenx.utils.viser_utils import (
+    create_visualizer,
+    visualize_mesh,
+    visualize_pointcloud,
+    visualize_x_grasp,
+)
 from realsense_demo import (
     DEFAULT_COLLISION_THRESHOLD_M,
     DEFAULT_GRASP_THRESHOLD,
@@ -25,6 +33,7 @@ from realsense_demo import (
     DEFAULT_NUM_GRASPS,
     FASTSAM_DEFAULT_MODEL,
     MIN_OBJECT_POINTS,
+    FLATTEN_HEIGHT,
     camera_to_planner_transform,
     create_grasp_sampler,
     depth_mask_to_point_cloud,
@@ -33,6 +42,7 @@ from realsense_demo import (
     sample_bin_collision_points,
     segment_frame_to_point_clouds,
     transform_poses,
+    visualize_frame_and_grasps,
 )
 from utils.get_hose_pose import estimate_hose_pose_3d, segment_hoses_from_depth
 from utils.scene_filters import (
@@ -42,10 +52,13 @@ from utils.scene_filters import (
     ffs_depth_from_stereo,
     filter_bin_background_objects,
     inset_bin_roi_mask,
+    project_unsegmented_to_bin_floor,
 )
 
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 5556
+DEFAULT_VISER_PORT = 8085
+DEFAULT_MAX_VISUALIZED_GRASPS = 50
 DEFAULT_EXTRINSICS = Path(__file__).resolve().parent / "calibrated_extrinsics.yaml"
 DUMMY_WIDTH = 640
 DUMMY_HEIGHT = 480
@@ -94,6 +107,108 @@ def compute_bin_center_pose_tcp(scene_geometry, camera_to_tcp):
     return bin_pose_tcp, matrix_to_xyzrxryrz(bin_pose_tcp)
 
 
+def _draw_camera_axes_2d(image, frame_pose, intrinsics, axis_len=0.05):
+    """Project and draw 3D coordinate axes (X=red, Y=green, Z=blue) onto a BGR image."""
+    pose = np.asarray(frame_pose, dtype=np.float64)
+    origin = pose[:3, 3]
+    if origin[2] <= 1e-6:
+        return None
+    R = pose[:3, :3]
+    K = np.array(
+        [[intrinsics.fx, 0, intrinsics.ppx], [0, intrinsics.fy, intrinsics.ppy], [0, 0, 1]],
+        dtype=np.float64,
+    )
+    coeffs = getattr(intrinsics, "coeffs", None)
+    dist = np.asarray(coeffs, dtype=np.float64).reshape(-1) if coeffs is not None else None
+    axis_pts = np.vstack([origin, origin + R.T * axis_len])
+    pixels, _ = cv2.projectPoints(axis_pts, np.zeros(3), np.zeros(3), K, dist)
+    pixels = np.rint(pixels.reshape(-1, 2)).astype(np.int32)
+    origin_px = tuple(pixels[0])
+    for pt, color, label in zip(pixels[1:], ((0, 0, 255), (0, 255, 0), (255, 0, 0)), ("X", "Y", "Z")):
+        cv2.arrowedLine(image, origin_px, tuple(pt), color, 2, tipLength=0.2)
+        cv2.putText(image, label, (pt[0] + 3, pt[1] - 3), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
+    return origin_px
+
+
+def render_segmentation_overlay(
+    color_image,
+    object_masks=None,
+    object_scores=None,
+    selected_idx=None,
+    scene_geometry=None,
+    intrinsics=None,
+    title=None,
+    max_width=640,
+):
+    """Render a get_object_pose-style segmentation overlay as an RGB uint8 image for Viser's GUI."""
+    bgr = np.asarray(color_image, dtype=np.uint8).copy()
+    overlay = np.zeros_like(bgr)
+
+    if isinstance(scene_geometry, dict) and scene_geometry.get("bin_mask") is not None:
+        overlay[np.asarray(scene_geometry["bin_mask"], dtype=bool)] = (0, 220, 120)
+
+    masks = object_masks or []
+    for idx, mask in enumerate(masks):
+        m = np.asarray(mask, dtype=bool)
+        overlay[m] = (255, 160, 0) if idx == selected_idx else (0, 255, 0)
+
+    if np.any(overlay):
+        bgr = cv2.addWeighted(bgr, 0.65, overlay, 0.35, 0)
+
+    for idx, mask in enumerate(masks):
+        m_u8 = np.asarray(mask, dtype=np.uint8)
+        contours, _ = cv2.findContours(m_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not contours:
+            continue
+        contour = max(contours, key=cv2.contourArea)
+        is_selected = idx == selected_idx
+        contour_color = (255, 120, 0) if is_selected else (0, 255, 255)
+        cv2.drawContours(bgr, [contour], -1, contour_color, 3 if is_selected else 2)
+        moments = cv2.moments(contour)
+        if moments["m00"] > 0:
+            cx, cy = int(moments["m10"] / moments["m00"]), int(moments["m01"] / moments["m00"])
+        else:
+            cx, cy = int(contour[0, 0, 0]), int(contour[0, 0, 1])
+        cv2.circle(bgr, (cx, cy), 5, (0, 0, 255), -1)
+        score_txt = f" ({object_scores[idx]:.2f})" if object_scores is not None and idx < len(object_scores) else ""
+        sel_txt = " [SEL]" if is_selected else ""
+        cv2.putText(
+            bgr,
+            f"obj {idx}{score_txt}{sel_txt}",
+            (cx + 8, cy - 8),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            contour_color,
+            2,
+        )
+
+    if isinstance(scene_geometry, dict) and intrinsics is not None:
+        tag_pose = scene_geometry.get("tag_pose_camera")
+        tag_px = _draw_camera_axes_2d(bgr, tag_pose, intrinsics, axis_len=0.05) if tag_pose is not None else None
+        if tag_px is not None:
+            tag_id = scene_geometry.get("side_tag_id", scene_geometry.get("tag_id"))
+            tag_label = "AprilTag" if tag_id is None else f"AprilTag {tag_id}"
+            cv2.putText(bgr, tag_label, (tag_px[0] + 8, tag_px[1] - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+
+        latch_pose = scene_geometry.get("latch_pose_camera")
+        latch_px = _draw_camera_axes_2d(bgr, latch_pose, intrinsics, axis_len=0.06) if latch_pose is not None else None
+        if latch_px is not None:
+            if tag_px is not None:
+                cv2.line(bgr, tag_px, latch_px, (0, 255, 255), 2, cv2.LINE_AA)
+            cv2.circle(bgr, latch_px, 6, (0, 165, 255), -1)
+            cv2.putText(bgr, "Latch", (latch_px[0] + 8, latch_px[1] - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
+
+    if title:
+        cv2.putText(bgr, title, (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+
+    h, w = bgr.shape[:2]
+    if max_width and w > max_width:
+        scale = max_width / float(w)
+        bgr = cv2.resize(bgr, (int(round(w * scale)), int(round(h * scale))), interpolation=cv2.INTER_AREA)
+
+    return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+
 # region Dummy Warm-up Data
 def make_dummy_warmup_inputs(width=DUMMY_WIDTH, height=DUMMY_HEIGHT):
     """Create synthetic RGB, stereo IR, and table+object depth inputs for table-mode warm-up."""
@@ -134,8 +249,77 @@ class PerceptionService:
         self.fastsam_model = None
         self.ffs_model = None
         self.grasp_sampler = None
+        self.gripper_surface_points = None
         self.camera_to_tcp = None
         self.warmed_up = False
+        self.vis = None
+        self._status_md = None
+        self._seg_image_handle = None
+        self._vis_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="viser-worker")
+        self._rs_pipeline = None
+        self._rs_depth_source = None
+        self._rs_intrinsics = None
+        self._rs_ir_intrinsics = None
+        self._rs_ir_to_color_extr = None
+        self._rs_baseline_m = None
+        self._rs_raw_depth_scale = None
+        self._rs_align = None
+        self._rs_temporal_filter = None
+        self._rs_hole_filling_filter = None
+
+    def init_visualizer(self):
+        """Start the Viser web server (default localhost:8085) with live status and segmentation corner panel."""
+        if getattr(self.args, "no_visualization", False) or self.vis is not None:
+            return
+        port = int(getattr(self.args, "viser_port", DEFAULT_VISER_PORT))
+        self.vis = create_visualizer(port=port)
+        with self.vis.gui.add_folder("Perception Monitor", expand_by_default=True):
+            self._status_md = self.vis.gui.add_markdown("**State:** Idle — waiting for request")
+            placeholder = np.full((180, 320, 3), 30, dtype=np.uint8)
+            cv2.putText(
+                placeholder,
+                "Waiting for frame...",
+                (36, 95),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                (200, 200, 200),
+                2,
+            )
+            self._seg_image_handle = self.vis.gui.add_image(
+                placeholder,
+                label="Segmentation",
+                format="jpeg",
+                jpeg_quality=85,
+            )
+        print(f"Viser live monitor started at http://localhost:{port}")
+
+    def _set_state(self, state, detail=None):
+        """Print the current pipeline state to stdout and mirror it in the Viser status panel."""
+        msg = f"{state} — {detail}" if detail else state
+        print(f"[Perception] {msg}", flush=True)
+        if self._status_md is not None:
+            self._status_md.content = f"**State:** `{state}`" + (f"\n\n{detail}" if detail else "")
+
+    def _update_seg_image(self, rgb_image):
+        """Update the corner segmentation preview image in Viser."""
+        if self._seg_image_handle is not None and rgb_image is not None:
+            self._seg_image_handle.image = np.ascontiguousarray(rgb_image, dtype=np.uint8)
+
+    def _submit_vis(self, fn):
+        """Run a Viser update asynchronously so it never blocks the ZMQ reply."""
+        if self.vis is None:
+            return
+        if getattr(self.args, "sync_visualization", False):
+            fn()
+            return
+
+        def _safe_run():
+            try:
+                fn()
+            except Exception as exc:
+                print(f"[Perception] Warning: background Viser update failed: {exc}", flush=True)
+
+        self._vis_executor.submit(_safe_run)
 
     def load_models(self):
         """Load FastSAM, Fast-FoundationStereo, GraspGenX, and camera-to-TCP extrinsics if not already loaded."""
@@ -147,32 +331,45 @@ class PerceptionService:
             fastsam_path = Path(self.args.fastsam_model)
             if not fastsam_path.is_absolute() and (REPO_ROOT / fastsam_path).exists():
                 fastsam_path = REPO_ROOT / fastsam_path
-            print(f"Loading FastSAM ({fastsam_path}) on {self.device}...")
+            self._set_state("loading-fastsam", f"{fastsam_path} on {self.device}")
             self.fastsam_model = FastSAM(str(fastsam_path))
 
-        if self.ffs_model is None:
-            print("Loading Fast-FoundationStereo...")
+        if getattr(self.args, "depth", "nvidia") == "nvidia" and self.ffs_model is None:
+            self._set_state("loading-fastfoundation-stereo")
             self.ffs_model = FastFoundationStereo(onnx_path=self.args.ffs_model, warmup=False)
 
         if self.grasp_sampler is None:
-            print("Loading GraspGenX...")
+            self._set_state("loading-graspgenx")
             self.grasp_sampler = create_grasp_sampler(self.args)
 
+        if self.gripper_surface_points is None and self.grasp_sampler is not None:
+            gripper = self.grasp_sampler.get_gripper_info()
+            num_samples = int(getattr(self.args, "num_collision_samples", DEFAULT_NUM_COLLISION_SAMPLES))
+            sampled, _ = trimesh.sample.sample_surface(gripper.collision_mesh, num_samples)
+            self.gripper_surface_points = np.asarray(sampled, dtype=np.float32)
+
     def warmup(self):
-        """Warm up Fast-FoundationStereo, table filtering + FastSAM, and GraspGenX in table mode."""
+        """Warm up depth estimation (if nvidia), table filtering + FastSAM, and GraspGenX in table mode."""
         t0 = time.perf_counter()
+        self._set_state("warm-up", "Loading models...")
         self.load_models()
 
         color_image, left_ir, right_ir, depth_image, intrinsics, depth_scale, baseline_m = (
             make_dummy_warmup_inputs()
         )
 
-        # 1. Warm up Fast-FoundationStereo
-        t_ffs = time.perf_counter()
-        ffs_depth = ffs_depth_from_stereo(self.ffs_model, left_ir, right_ir, intrinsics, baseline_m)
-        ffs_ms = (time.perf_counter() - t_ffs) * 1000.0
+        # 1. Warm up Fast-FoundationStereo (only when --depth nvidia)
+        if getattr(self.args, "depth", "nvidia") == "nvidia":
+            self._set_state("warm-up: fastfoundation-stereo")
+            t_ffs = time.perf_counter()
+            ffs_depth = ffs_depth_from_stereo(self.ffs_model, left_ir, right_ir, intrinsics, baseline_m)
+            ffs_ms = (time.perf_counter() - t_ffs) * 1000.0
+        else:
+            ffs_depth = depth_image
+            ffs_ms = 0.0
 
         # 2. Warm up table filter + FastSAM segmentation from scene_filters
+        self._set_state("warm-up: fastsam")
         t_sam = time.perf_counter()
         _, filtered_depth, keep_mask, scene_geometry = filter_scene_frame(
             color_image, depth_image, intrinsics, depth_scale, scene_mode="table"
@@ -188,14 +385,6 @@ class PerceptionService:
             self.device,
             self.args.min_object_points,
         )
-        object_pcs, object_scores, object_masks = filter_bin_background_objects(
-            object_pcs,
-            object_scores,
-            object_masks,
-            scene_geometry,
-            keep_mask,
-            camera_to_planner,
-        )
         fastsam_ms = (time.perf_counter() - t_sam) * 1000.0
 
         # Fallback to the synthetic foreground mask if FastSAM finds no mask on the dummy image
@@ -207,6 +396,7 @@ class PerceptionService:
             object_masks = [fallback_mask]
 
         # 3. Warm up GraspGenX + collision filter in table mode
+        self._set_state("warm-up: graspgenx")
         t_grasp = time.perf_counter()
         grasp_results = run_grasp_estimation(
             object_pcs,
@@ -218,11 +408,18 @@ class PerceptionService:
             self.grasp_sampler,
             self.args,
             object_scores=object_scores,
+            gripper_surface_points=self.gripper_surface_points,
         )
         graspgenx_ms = (time.perf_counter() - t_grasp) * 1000.0
         total_ms = (time.perf_counter() - t0) * 1000.0
 
         self.warmed_up = True
+        self._set_state("idle", f"Warm-up complete ({total_ms:.0f} ms)")
+        print(
+            f"[Timing] warm-up [ms] — ffs: {ffs_ms:.1f} | fastsam: {fastsam_ms:.1f} | "
+            f"graspgenx: {graspgenx_ms:.1f} | total: {total_ms:.1f}",
+            flush=True,
+        )
         return {
             "status": "ok",
             "service": "warm-up",
@@ -238,69 +435,132 @@ class PerceptionService:
             },
         }
 
-    def capture_stereo_frame(self):
-        """Capture color + stereo IR from RealSense and predict metric depth with Fast-FoundationStereo."""
-        pipeline, config = rs.pipeline(), rs.config()
-        config.enable_stream(rs.stream.color, 1280, 720, rs.format.bgr8, 15)
-        config.enable_stream(rs.stream.infrared, 1, 1280, 720, rs.format.y8, 15)
-        config.enable_stream(rs.stream.infrared, 2, 1280, 720, rs.format.y8, 15)
+    def _ensure_camera_started(self):
+        """Start and warm up a single persistent RealSense pipeline once (reused across all requests)."""
+        depth_source = getattr(self.args, "depth", "nvidia")
+        if self._rs_pipeline is not None and self._rs_depth_source == depth_source:
+            return
+        self.close_camera()
 
-        profile = pipeline.start(config)
+        pipeline = rs.pipeline()
+        profile = None
+        last_exc = None
+        for fps in (30, 15):
+            config = rs.config()
+            config.enable_stream(rs.stream.color, 1280, 720, rs.format.bgr8, fps)
+            if depth_source == "intel":
+                config.enable_stream(rs.stream.depth, 1280, 720, rs.format.z16, fps)
+            else:
+                config.enable_stream(rs.stream.infrared, 1, 1280, 720, rs.format.y8, fps)
+                config.enable_stream(rs.stream.infrared, 2, 1280, 720, rs.format.y8, fps)
+            try:
+                profile = pipeline.start(config)
+                print(f"[Perception] Persistent RealSense stream started ({depth_source}, 1280x720 @ {fps} fps)", flush=True)
+                break
+            except RuntimeError as exc:
+                last_exc = exc
+        if profile is None:
+            raise RuntimeError(f"Failed to start RealSense pipeline: {last_exc}")
+
         depth_sensor = profile.get_device().first_depth_sensor()
         if depth_sensor.supports(rs.option.emitter_enabled):
             depth_sensor.set_option(rs.option.emitter_enabled, 1.0 if getattr(self.args, "emitter", True) else 0.0)
 
         color_profile = profile.get_stream(rs.stream.color).as_video_stream_profile()
-        ir1_profile = profile.get_stream(rs.stream.infrared, 1).as_video_stream_profile()
-        ir2_profile = profile.get_stream(rs.stream.infrared, 2).as_video_stream_profile()
-        intrinsics = color_profile.get_intrinsics()
-        ir_intrinsics = ir1_profile.get_intrinsics()
-        ir_to_color_extr = ir1_profile.get_extrinsics_to(color_profile)
-        baseline_m = abs(ir1_profile.get_extrinsics_to(ir2_profile).translation[0])
-        depth_scale = 1.0
+        self._rs_intrinsics = color_profile.get_intrinsics()
+        self._rs_depth_source = depth_source
+        self._rs_pipeline = pipeline
 
-        try:
+        if depth_source == "intel":
+            self._rs_raw_depth_scale = float(depth_sensor.get_depth_scale())
+            self._rs_align = rs.align(rs.stream.color)
+            self._rs_temporal_filter = rs.temporal_filter()
+            self._rs_temporal_filter.set_option(rs.option.filter_smooth_alpha, 0.4)
+            self._rs_temporal_filter.set_option(rs.option.filter_smooth_delta, 20.0)
+            self._rs_hole_filling_filter = rs.hole_filling_filter()
+            self._rs_hole_filling_filter.set_option(rs.option.holes_fill, 2)
+            for _ in range(30):
+                aligned_frames = self._rs_align.process(pipeline.wait_for_frames())
+                d_frame = aligned_frames.get_depth_frame()
+                if d_frame:
+                    d_frame = self._rs_temporal_filter.process(d_frame)
+                    self._rs_hole_filling_filter.process(d_frame)
+        else:
+            ir1_profile = profile.get_stream(rs.stream.infrared, 1).as_video_stream_profile()
+            ir2_profile = profile.get_stream(rs.stream.infrared, 2).as_video_stream_profile()
+            self._rs_ir_intrinsics = ir1_profile.get_intrinsics()
+            self._rs_ir_to_color_extr = ir1_profile.get_extrinsics_to(color_profile)
+            self._rs_baseline_m = abs(ir1_profile.get_extrinsics_to(ir2_profile).translation[0])
             for _ in range(30):
                 pipeline.wait_for_frames()
 
-            frames = pipeline.wait_for_frames()
-            c_frame = frames.get_color_frame()
-            ir1_frame, ir2_frame = frames.get_infrared_frame(1), frames.get_infrared_frame(2)
-            if not c_frame or not ir1_frame or not ir2_frame:
-                raise RuntimeError("RealSense camera failed to return a complete color + stereo IR frame.")
+    def _grab_fresh_frames(self, settle_frames=2):
+        """Flush any queued stale frames and return a freshly captured frameset."""
+        while self._rs_pipeline.poll_for_frames():
+            pass
+        frames = None
+        for _ in range(max(1, int(settle_frames))):
+            frames = self._rs_pipeline.wait_for_frames()
+            if self._rs_depth_source == "intel" and self._rs_align is not None:
+                aligned = self._rs_align.process(frames)
+                d_frame = aligned.get_depth_frame()
+                if d_frame:
+                    d_frame = self._rs_temporal_filter.process(d_frame)
+                    self._rs_hole_filling_filter.process(d_frame)
+                frames = aligned
+        return frames
 
+    def close_camera(self):
+        """Stop the persistent RealSense pipeline if currently running."""
+        if self._rs_pipeline is not None:
+            try:
+                self._rs_pipeline.stop()
+            except Exception:
+                pass
+            self._rs_pipeline = None
+            self._rs_depth_source = None
+
+    def capture_stereo_frame(self):
+        """Capture color + metric depth (m) from the persistent RealSense pipeline ('nvidia' or 'intel')."""
+        self._ensure_camera_started()
+        if self._rs_depth_source == "intel":
+            self._set_state("intel-realsense-depth", "Capturing aligned RealSense depth...")
+            aligned_frames = self._grab_fresh_frames(settle_frames=3)
+            c_frame = aligned_frames.get_color_frame()
+            d_frame = aligned_frames.get_depth_frame()
+            if not c_frame or not d_frame:
+                raise RuntimeError("RealSense camera failed to return aligned color + depth frames.")
+            d_frame = self._rs_hole_filling_filter.process(self._rs_temporal_filter.process(d_frame))
             color_image = np.asanyarray(c_frame.get_data()).copy()
-            left_ir = np.asanyarray(ir1_frame.get_data()).copy()
-            right_ir = np.asanyarray(ir2_frame.get_data()).copy()
-            ir_depth = ffs_depth_from_stereo(self.ffs_model, left_ir, right_ir, ir_intrinsics, baseline_m)
-            depth_image = align_depth_to_color(ir_depth, ir_intrinsics, intrinsics, ir_to_color_extr)
-        finally:
-            pipeline.stop()
+            depth_image = np.asanyarray(d_frame.get_data()).astype(np.float32) * self._rs_raw_depth_scale
+            return color_image, depth_image, self._rs_intrinsics, 1.0
 
-        return color_image, depth_image, intrinsics, depth_scale
+        frames = self._grab_fresh_frames(settle_frames=2)
+        c_frame = frames.get_color_frame()
+        ir1_frame, ir2_frame = frames.get_infrared_frame(1), frames.get_infrared_frame(2)
+        if not c_frame or not ir1_frame or not ir2_frame:
+            raise RuntimeError("RealSense camera failed to return a complete color + stereo IR frame.")
+
+        color_image = np.asanyarray(c_frame.get_data()).copy()
+        left_ir = np.asanyarray(ir1_frame.get_data()).copy()
+        right_ir = np.asanyarray(ir2_frame.get_data()).copy()
+        self._set_state("fastfoundation-stereo", "Running stereo depth estimation...")
+        ir_depth = ffs_depth_from_stereo(
+            self.ffs_model, left_ir, right_ir, self._rs_ir_intrinsics, self._rs_baseline_m
+        )
+        depth_image = align_depth_to_color(
+            ir_depth, self._rs_ir_intrinsics, self._rs_intrinsics, self._rs_ir_to_color_extr
+        )
+        return color_image, depth_image, self._rs_intrinsics, 1.0
 
     def capture_color_frame(self):
-        """Capture a single RGB color frame and its camera intrinsics from RealSense."""
-        pipeline, config = rs.pipeline(), rs.config()
-        config.enable_stream(rs.stream.color, 1280, 720, rs.format.bgr8, 15)
-
-        profile = pipeline.start(config)
-        color_profile = profile.get_stream(rs.stream.color).as_video_stream_profile()
-        intrinsics = color_profile.get_intrinsics()
-
-        try:
-            for _ in range(30):
-                pipeline.wait_for_frames()
-
-            frames = pipeline.wait_for_frames()
-            c_frame = frames.get_color_frame()
-            if not c_frame:
-                raise RuntimeError("RealSense camera failed to return a color frame.")
-            color_image = np.asanyarray(c_frame.get_data()).copy()
-        finally:
-            pipeline.stop()
-
-        return color_image, intrinsics
+        """Capture a single fresh RGB color frame and its camera intrinsics from the persistent RealSense pipeline."""
+        self._ensure_camera_started()
+        frames = self._grab_fresh_frames(settle_frames=2)
+        c_frame = frames.get_color_frame()
+        if not c_frame:
+            raise RuntimeError("RealSense camera failed to return a color frame.")
+        return np.asanyarray(c_frame.get_data()).copy(), self._rs_intrinsics
 
     def pull_bin(self, part=None):
         """Detect the side AprilTag for the requested bin/part and return the hook latching pose in the TCP frame."""
@@ -309,10 +569,12 @@ class PerceptionService:
             extrinsics_path = getattr(self.args, "extrinsics", None) or DEFAULT_EXTRINSICS
             self.camera_to_tcp = load_camera_to_tcp(extrinsics_path)
 
+        self._set_state("pull_bin: capture", f"Capturing RGB frame (part={part or 'any'})...")
         t_capture = time.perf_counter()
         color_image, intrinsics = self.capture_color_frame()
         capture_ms = (time.perf_counter() - t_capture) * 1000.0
 
+        self._set_state("pull_bin: apriltag", f"Detecting side AprilTag (part={part or 'any'})...")
         t_detect = time.perf_counter()
         latch_info = detect_bin_latch_pose(color_image, intrinsics, part_name=part)
         if latch_info is None:
@@ -325,6 +587,25 @@ class PerceptionService:
         tag_pose_tcp = self.camera_to_tcp @ latch_info["tag_pose_camera"]
         bin_center_pose, bin_center_xyzrxryrz = compute_bin_center_pose_tcp(
             latch_info, self.camera_to_tcp
+        )
+
+        if self.vis is not None:
+            def _vis_pull_bin():
+                seg_rgb = render_segmentation_overlay(
+                    color_image,
+                    scene_geometry=latch_info,
+                    intrinsics=intrinsics,
+                    title=f"pull_bin: {latch_info['bin_name']} (tag {latch_info['side_tag_id']})",
+                )
+                self._update_seg_image(seg_rgb)
+            self._submit_vis(_vis_pull_bin)
+        self._set_state(
+            "idle",
+            f"pull_bin complete ({latch_info['bin_name']}, side_tag={latch_info['side_tag_id']}, {total_ms:.0f} ms)",
+        )
+        print(
+            f"[Timing] pull_bin [ms] — capture: {capture_ms:.1f} | apriltag: {detect_ms:.1f} | total: {total_ms:.1f}",
+            flush=True,
         )
 
         return {
@@ -354,11 +635,13 @@ class PerceptionService:
         self.load_models()
 
         # 1. Capture stereo IR frame and predict Fast-FoundationStereo depth
+        self._set_state("bin-picking: fastfoundation-stereo", f"Capturing stereo IR (part={part or 'any'})...")
         t_capture = time.perf_counter()
         color_image, depth_image, intrinsics, depth_scale = self.capture_stereo_frame()
         capture_ffs_ms = (time.perf_counter() - t_capture) * 1000.0
 
         # 2. Filter scene in bin mode (matching requested part if provided) and segment objects with FastSAM
+        self._set_state("bin-picking: bin-filter", f"Detecting bin AprilTag (part={part or 'any'})...")
         t_sam = time.perf_counter()
         _, filtered_depth, keep_mask, scene_geometry = filter_scene_frame(
             color_image, depth_image, intrinsics, depth_scale, scene_mode="bin", part_name=part
@@ -367,6 +650,8 @@ class PerceptionService:
             target_desc = f" for part '{part}'" if part else ""
             raise RuntimeError(f"Requested bin AprilTag{target_desc} was not detected in the frame.")
         camera_to_planner = camera_to_planner_transform("bin", scene_geometry)
+
+        self._set_state("bin-picking: fastsam", "Segmenting objects inside bin...")
         object_pcs, object_scores, object_masks = segment_frame_to_point_clouds(
             self.fastsam_model,
             color_image,
@@ -385,9 +670,29 @@ class PerceptionService:
             keep_mask,
             camera_to_planner,
         )
+        filtered_depth = project_unsegmented_to_bin_floor(
+            filtered_depth,
+            object_masks,
+            scene_geometry,
+            intrinsics,
+            depth_scale,
+            FLATTEN_HEIGHT
+        )
         fastsam_ms = (time.perf_counter() - t_sam) * 1000.0
 
+        if self.vis is not None:
+            seg_rgb = render_segmentation_overlay(
+                color_image,
+                object_masks=object_masks,
+                object_scores=object_scores,
+                scene_geometry=scene_geometry,
+                intrinsics=intrinsics,
+                title=f"FastSAM: {len(object_pcs)} object(s)",
+            )
+            self._update_seg_image(seg_rgb)
+
         # 3. Sample synthetic bin points and estimate grasps (highest-confidence object with fallback)
+        self._set_state("bin-picking: graspgenx", f"Estimating grasps for {len(object_pcs)} object(s)...")
         t_grasp = time.perf_counter()
         bin_collision_points = (
             sample_bin_collision_points(scene_geometry, camera_to_planner, self.args.num_bin_points)
@@ -405,6 +710,7 @@ class PerceptionService:
             self.args,
             bin_collision_points=bin_collision_points,
             object_scores=object_scores,
+            gripper_surface_points=self.gripper_surface_points,
         )
         graspgenx_ms = (time.perf_counter() - t_grasp) * 1000.0
         total_ms = (time.perf_counter() - t0) * 1000.0
@@ -448,6 +754,50 @@ class PerceptionService:
                     obb_xyzrxryrzlwh = matrix_to_xyzrxryrz(obb_pose_tcp) + lwh
                 break
 
+        if self.vis is not None:
+            max_vis = int(getattr(self.args, "max_visualized_grasps", DEFAULT_MAX_VISUALIZED_GRASPS))
+            display_depth = np.where(keep_mask, filtered_depth, depth_image)
+            gripper_info = self.grasp_sampler.get_gripper_info()
+            num_ranked = len(ranked_grasps)
+
+            def _vis_bin_picking():
+                self.vis.scene.reset()
+                visualize_frame_and_grasps(
+                    self.vis,
+                    color_image,
+                    display_depth,
+                    intrinsics,
+                    depth_scale,
+                    camera_to_planner,
+                    object_pcs,
+                    grasp_results,
+                    gripper_info,
+                    max_vis,
+                    bin_collision_points=bin_collision_points,
+                )
+                seg_rgb = render_segmentation_overlay(
+                    color_image,
+                    object_masks=object_masks,
+                    object_scores=object_scores,
+                    selected_idx=selected_object_idx,
+                    scene_geometry=scene_geometry,
+                    intrinsics=intrinsics,
+                    title=f"bin-picking: {num_ranked} grasp(s) | obj={selected_object_idx}",
+                )
+                self._update_seg_image(seg_rgb)
+
+            self._submit_vis(_vis_bin_picking)
+
+        self._set_state(
+            "idle",
+            f"bin-picking done: {len(ranked_grasps)} grasp(s), obj={selected_object_idx} ({total_ms:.0f} ms)",
+        )
+        print(
+            f"[Timing] bin-picking [ms] — capture: {capture_ffs_ms:.1f} | filter+fastsam: {fastsam_ms:.1f} | "
+            f"graspgenx: {graspgenx_ms:.1f} | total: {total_ms:.1f}",
+            flush=True,
+        )
+
         return {
             "status": "ok",
             "service": "bin-picking",
@@ -484,11 +834,13 @@ class PerceptionService:
         self.load_models()
 
         # 1. Capture stereo IR frame and predict Fast-FoundationStereo depth
+        self._set_state("hose-picking: fastfoundation-stereo", f"Capturing stereo IR (part={part or 'any'})...")
         t_capture = time.perf_counter()
         color_image, depth_image, intrinsics, depth_scale = self.capture_stereo_frame()
         capture_ffs_ms = (time.perf_counter() - t_capture) * 1000.0
 
         # 2. Filter scene in bin mode (matching requested part if provided)
+        self._set_state("hose-picking: bin-filter", f"Detecting bin AprilTag (part={part or 'any'})...")
         t_seg = time.perf_counter()
         _, _, keep_mask, scene_geometry = filter_scene_frame(
             color_image, depth_image, intrinsics, depth_scale, scene_mode="bin", part_name=part
@@ -498,6 +850,7 @@ class PerceptionService:
             raise RuntimeError(f"Requested bin AprilTag{target_desc} was not detected in the frame.")
 
         # 3. Discard the bin rim from the ROI and segment cylindrical hoses inside the bin
+        self._set_state("hose-picking: hose-segmentation", "Segmenting hoses from depth...")
         hose_keep_mask = keep_mask & inset_bin_roi_mask(
             keep_mask.shape, intrinsics, scene_geometry, rim_inset_m=0.02
         )
@@ -537,6 +890,65 @@ class PerceptionService:
 
         best_grasp_pose = ranked_grasps[0] if ranked_grasps else None
         best_grasp_xyzrxryrz = ranked_xyzrxryrz[0] if ranked_xyzrxryrz else None
+
+        if self.vis is not None:
+            camera_to_planner = camera_to_planner_transform("bin", scene_geometry)
+            gripper = self.grasp_sampler.get_gripper_info() if self.grasp_sampler is not None else None
+            num_hoses = len(ranked_grasps)
+
+            def _vis_hose_picking():
+                self.vis.scene.reset()
+                valid_scene_mask = np.isfinite(depth_image) & (depth_image > 0)
+                scene_pc = depth_mask_to_point_cloud(depth_image, valid_scene_mask, intrinsics, depth_scale)
+                scene_rgb = np.asarray(color_image)[valid_scene_mask][:, ::-1]
+                visualize_pointcloud(
+                    self.vis, "scene/unfiltered", scene_pc, scene_rgb, transform=camera_to_planner, size=0.0025
+                )
+                if isinstance(scene_geometry, dict) and "faces" in scene_geometry:
+                    bin_pts = sample_bin_collision_points(scene_geometry, camera_to_planner, self.args.num_bin_points)
+                    visualize_pointcloud(self.vis, "scene/synthetic_bin_points", np.asarray(bin_pts), [40, 170, 255], size=0.0015)
+
+                tool_tcp = getattr(gripper, "tool_tcp_transform", None) if gripper is not None else None
+                tcp_to_base = np.eye(4) if tool_tcp is None else np.linalg.inv(np.asarray(tool_tcp, dtype=np.float64))
+                for idx, pose_info in enumerate(hose_poses):
+                    grasp_base_planner = camera_to_planner @ pose_info["pose_camera"] @ tcp_to_base
+                    if gripper is not None:
+                        visualize_x_grasp(
+                            self.vis,
+                            f"hoses/grasp_{idx:03d}",
+                            grasp_base_planner,
+                            color=[0, 100, 255] if idx == 0 else [0, 220, 120],
+                            gripper_info=gripper,
+                            linewidth=4.0 if idx == 0 else 1.5,
+                        )
+                        if idx == 0 and getattr(gripper, "collision_mesh", None) is not None:
+                            visualize_mesh(
+                                self.vis,
+                                "hoses/selected_grasp_mesh",
+                                gripper.collision_mesh,
+                                color=[0, 100, 255],
+                                transform=grasp_base_planner,
+                            )
+
+                hose_masks = [inst["mask"] for inst in instances if isinstance(inst, dict) and "mask" in inst]
+                seg_rgb = render_segmentation_overlay(
+                    color_image,
+                    object_masks=hose_masks,
+                    selected_idx=0 if hose_masks else None,
+                    scene_geometry=scene_geometry,
+                    intrinsics=intrinsics,
+                    title=f"hose-picking: {num_hoses} hose(s)",
+                )
+                self._update_seg_image(seg_rgb)
+
+            self._submit_vis(_vis_hose_picking)
+
+        self._set_state("idle", f"hose-picking done: {len(ranked_grasps)} hose(s) ({total_ms:.0f} ms)")
+        print(
+            f"[Timing] hose-picking [ms] — capture: {capture_ffs_ms:.1f} | bin_filter+hose_seg: {hose_seg_ms:.1f} | "
+            f"total: {total_ms:.1f}",
+            flush=True,
+        )
 
         return {
             "status": "ok",
@@ -599,11 +1011,14 @@ class PerceptionService:
                 try:
                     response = self.handle_request(request)
                 except Exception as exc:
+                    self._set_state("error", str(exc))
                     response = {"status": "error", "message": str(exc)}
                 sock.send_json(response)
         except KeyboardInterrupt:
             print("\nShutting down Perception ZMQ listener.")
         finally:
+            self.close_camera()
+            self._vis_executor.shutdown(wait=False)
             sock.close()
 # endregion
 
@@ -618,13 +1033,14 @@ def parse_args():
 
     # Model Paths & Configuration
     parser.add_argument("--fastsam-model", default=FASTSAM_DEFAULT_MODEL, help="FastSAM checkpoint path.")
+    parser.add_argument("--depth", choices=("nvidia", "intel"), default="intel", help="Depth source: 'nvidia' (Fast-FoundationStereo) or 'intel' (RealSense native depth).")
     parser.add_argument("--ffs-model", type=Path, default=None, help="Optional local ONNX path for Fast-FoundationStereo.")
     parser.add_argument("--extrinsics", type=Path, default=DEFAULT_EXTRINSICS, help="YAML containing the camera-to-TCP transform.")
     parser.add_argument("--emitter", action=argparse.BooleanOptionalAction, default=True, help="Enable RealSense IR emitter.")
     parser.add_argument("--hose-diameter", type=float, default=0.025, help="Known hose diameter (m) for hose-picking.")
     parser.add_argument("--depth-jump-thresh", type=float, default=0.006, help="Sobel depth gradient threshold (m/px) for hose-picking.")
     parser.add_argument("--min-ridge-curvature-factor", type=float, default=0.22, help="Min mean curvature factor for hose-picking.")
-    parser.add_argument("--gripper-name", default="robotiq_hande", help="Gripper asset name.")
+    parser.add_argument("--gripper-name", default="robotiq_hande_ext", help="Gripper asset name.")
     parser.add_argument("--checkpoints", type=Path, default=None, help="GraspGenX checkpoint root directory.")
     parser.add_argument("--gen-pth", default=None, help="Generator checkpoint filename.")
     parser.add_argument("--dis-pth", default=None, help="Discriminator checkpoint filename.")
@@ -636,12 +1052,12 @@ def parse_args():
     parser.add_argument("--num-grasps", type=int, default=DEFAULT_NUM_GRASPS)
     parser.add_argument("--topk-num-grasps", type=int, default=-1)
     parser.add_argument("--moe-num-yaws", type=int, default=36)
-    parser.add_argument("--moe-z-offsets-cm", default="-2,-1,0,1")
+    parser.add_argument("--moe-z-offsets-cm", default="-2,-1")
     parser.add_argument("--moe-outlier-threshold", type=float, default=0.014)
     parser.add_argument("--moe-obb-mode", choices=("advanced", "pca"), default="advanced")
     parser.add_argument("--moe-skip-obb-rule", choices=("auto", "never"), default="never")
     parser.add_argument("--moe-obb-density", choices=("sparse", "dense", "dense-topandside"), default="dense")
-    parser.add_argument("--moe-obb-position-spacing-cm", type=float, default=0.7)
+    parser.add_argument("--moe-obb-position-spacing-cm", type=float, default=1.2)
     parser.add_argument("--collision-threshold", type=float, default=DEFAULT_COLLISION_THRESHOLD_M)
     parser.add_argument("--num-collision-samples", type=int, default=DEFAULT_NUM_COLLISION_SAMPLES)
     parser.add_argument("--max-scene-points", type=int, default=DEFAULT_MAX_SCENE_POINTS)
@@ -649,12 +1065,16 @@ def parse_args():
     parser.add_argument("--min-object-points", type=int, default=MIN_OBJECT_POINTS)
     parser.add_argument("--tensorrt", action="store_true")
     parser.add_argument("--tensorrt-precision", choices=("fp32", "fp16"), default="fp32")
+    parser.add_argument("--viser-port", type=int, default=DEFAULT_VISER_PORT, help="Viser live monitor port (default: 8085).")
+    parser.add_argument("--max-visualized-grasps", type=int, default=DEFAULT_MAX_VISUALIZED_GRASPS, help="Max top grasps to render per object in Viser.")
+    parser.add_argument("--no-visualization", action="store_true", help="Disable the Viser live monitor server.")
 
     return parser.parse_args()
 
 def main():
     args = parse_args()
     service = PerceptionService(args)
+    service.init_visualizer()
     if args.warmup_on_start:
         print("Running initial warm-up...")
         result = service.warmup()

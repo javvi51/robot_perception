@@ -483,20 +483,25 @@ def filter_bin_background_objects(
     scene_geometry,
     keep_mask,
     camera_to_planner,
-    max_bin_extent_ratio=0.80,
-    max_mask_coverage=0.70,
+    max_bin_extent_ratio=0.75,
+    max_mask_coverage=0.50,
+    max_floor_z_m=0.015,
+    max_floor_thickness_m=0.015,
+    min_floor_mask_coverage=0.20,
 ):
-    """Discard segmented objects that span the bin/background rather than a graspable part."""
-    if not object_pcs:
+    """Discard segmented objects that belong to the bin floor/background rather than a graspable part."""
+    if not object_pcs or not isinstance(scene_geometry, dict) or "vertices_camera" not in scene_geometry:
         return object_pcs, object_scores, object_masks
 
     valid_area = int(np.count_nonzero(keep_mask))
 
-    # Compute bin XY axes and dimensions in planner coordinates from the 4 rim corners
+    # Compute bin floor XY axes and dimensions in planner coordinates (floor_bot = vertices[4:8], z = 0)
     vertices = np.asarray(scene_geometry["vertices_camera"], dtype=np.float64)
     bin_pts_planner = (vertices @ camera_to_planner[:3, :3].T) + camera_to_planner[:3, 3]
-    x_vec = bin_pts_planner[1, :2] - bin_pts_planner[0, :2]
-    y_vec = bin_pts_planner[3, :2] - bin_pts_planner[0, :2]
+    floor_idx = slice(4, 8) if len(bin_pts_planner) >= 8 else slice(0, 4)
+    floor_pts = bin_pts_planner[floor_idx]
+    x_vec = floor_pts[1, :2] - floor_pts[0, :2]
+    y_vec = floor_pts[3, :2] - floor_pts[0, :2]
     bin_length = float(np.linalg.norm(x_vec))
     bin_width = float(np.linalg.norm(y_vec))
     x_dir = x_vec / max(bin_length, 1e-8)
@@ -505,10 +510,11 @@ def filter_bin_background_objects(
     kept_pcs, kept_scores, kept_masks = [], [], []
     for idx, (pc, score, mask) in enumerate(zip(object_pcs, object_scores, object_masks)):
         mask_area = int(np.count_nonzero(mask))
-        if valid_area > 0 and (mask_area / valid_area) >= max_mask_coverage:
+        mask_coverage = (mask_area / valid_area) if valid_area > 0 else 0.0
+        if mask_coverage >= max_mask_coverage:
             print(
                 f"Discarding segmented object {idx}: mask covers "
-                f"{100.0 * mask_area / valid_area:.1f}% of bin ROI (background/bin)."
+                f"{100.0 * mask_coverage:.1f}% of bin ROI (background/bin)."
             )
             continue
 
@@ -526,8 +532,25 @@ def filter_bin_background_objects(
         ):
             print(
                 f"Discarding segmented object {idx}: 3D extent "
-                f"({obj_len:.3f}m x {obj_wid:.3f}m) matches bin size "
+                f"({obj_len:.3f}m x {obj_wid:.3f}m) matches bin floor size "
                 f"({bin_length:.3f}m x {bin_width:.3f}m)."
+            )
+            continue
+
+        # Discard flat patches lying on the bin floor plane (z ≈ 0 in planner frame)
+        z_vals = obj_pts[:, 2]
+        z_median = float(np.median(z_vals))
+        z_spread = float(np.percentile(z_vals, 90.0) - np.percentile(z_vals, 10.0))
+        is_flat_on_floor = z_median <= max_floor_z_m and z_spread <= max_floor_thickness_m
+        is_large_patch = (
+            mask_coverage >= min_floor_mask_coverage
+            or (bin_length > 1e-6 and obj_len >= 0.50 * bin_length)
+            or (bin_width > 1e-6 and obj_wid >= 0.50 * bin_width)
+        )
+        if is_flat_on_floor and is_large_patch:
+            print(
+                f"Discarding segmented object {idx}: flat bin-floor patch "
+                f"(median_z={z_median:.3f}m, spread={z_spread:.3f}m, coverage={100.0 * mask_coverage:.1f}%)."
             )
             continue
 
@@ -536,6 +559,63 @@ def filter_bin_background_objects(
         kept_masks.append(mask)
 
     return kept_pcs, kept_scores, kept_masks
+
+
+def project_unsegmented_to_bin_floor(
+    filtered_depth,
+    object_masks,
+    scene_geometry,
+    intrinsics,
+    depth_scale=1.0,
+    max_height_above_floor_m=0.03,
+):
+    """Ground unsegmented depth pixels within max_height_above_floor_m above the synthetic bin floor onto the floor plane."""
+    depth_out = np.asarray(filtered_depth).copy()
+    if not isinstance(scene_geometry, dict) or not {"vertices_camera", "z_axis_camera"}.issubset(scene_geometry):
+        return depth_out
+
+    vertices = np.asarray(scene_geometry["vertices_camera"], dtype=np.float64)
+    if vertices.ndim != 2 or len(vertices) < 8:
+        return depth_out
+
+    floor_origin = vertices[4:8].mean(axis=0)
+    floor_normal = np.asarray(scene_geometry["z_axis_camera"], dtype=np.float64)
+    n_norm = np.linalg.norm(floor_normal)
+    if n_norm < 1e-8 or not np.isfinite(floor_origin).all() or not np.isfinite(floor_normal).all():
+        return depth_out
+    floor_normal = floor_normal / n_norm
+    if np.dot(floor_normal, vertices[:4].mean(axis=0) - floor_origin) < 0:
+        floor_normal = -floor_normal
+
+    all_objects = np.zeros(depth_out.shape, dtype=bool)
+    for mask in object_masks or []:
+        all_objects |= np.asarray(mask, dtype=bool)
+
+    unseg_mask = np.isfinite(depth_out) & (depth_out > 0) & ~all_objects
+    rows, cols = np.nonzero(unseg_mask)
+    if len(rows) == 0:
+        return depth_out
+
+    rays = np.column_stack(
+        (
+            (cols.astype(np.float64) - intrinsics.ppx) / intrinsics.fx,
+            (rows.astype(np.float64) - intrinsics.ppy) / intrinsics.fy,
+            np.ones(len(rows), dtype=np.float64),
+        )
+    )
+    z_curr = depth_out[rows, cols].astype(np.float64) * float(depth_scale)
+    pts_curr = rays * z_curr[:, None]
+    height_above_floor = (pts_curr - floor_origin) @ floor_normal
+
+    denom = rays @ floor_normal
+    numer = float(np.dot(floor_origin, floor_normal))
+    valid = (height_above_floor <= float(max_height_above_floor_m)) & (np.abs(denom) > 1e-6)
+    z_floor = np.zeros(len(rows), dtype=np.float64)
+    z_floor[valid] = numer / denom[valid]
+    valid &= np.isfinite(z_floor) & (z_floor > 0)
+
+    depth_out[rows[valid], cols[valid]] = (z_floor[valid] / float(depth_scale)).astype(depth_out.dtype)
+    return depth_out
 
 # endregion
 

@@ -92,7 +92,7 @@ realsense = [
 fastsam = [
     "ultralytics",
 ]
-# Empty on Jetson to prevent fetching x86 tensorrt wheels
+# Empty on Jetson to prevent fetching x86 tensorrt wheels (uses system JetPack TensorRT 10.x)
 tensorrt = []
 
 [tool.setuptools]
