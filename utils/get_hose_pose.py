@@ -15,15 +15,19 @@ metric depth image, then segments individual hoses using geometric rules:
 
 import argparse
 from pathlib import Path
+import re
 import sys
 import threading
 import time
 
 import cv2
 import numpy as np
+from scipy.spatial import cKDTree
 import viser
 
 UTILS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = UTILS_DIR.parent
+DEFAULT_HOSE_MODEL = REPO_ROOT / "assets" / "hoses" / "part_c.openplx"
 if str(UTILS_DIR) not in sys.path:
     sys.path.insert(0, str(UTILS_DIR))
 
@@ -203,7 +207,12 @@ def segment_hoses_from_depth(
 
 
 # region 3D Pose Estimation
-def estimate_hose_pose_3d(depth_m: np.ndarray, instance: dict, intrinsics):
+def estimate_hose_pose_3d(
+    depth_m: np.ndarray,
+    instance: dict,
+    intrinsics,
+    hose_diameter_m: float = 0.0,
+):
     """Back-project a segmented hose mask and centerline, and compute a 4x4 grasp pose.
 
     The pose origin is placed at the midpoint of the 3D centerline, with:
@@ -215,10 +224,15 @@ def estimate_hose_pose_3d(depth_m: np.ndarray, instance: dict, intrinsics):
     hose_points, _, _, _ = depth_to_point_cloud(mask_depth, intrinsics, depth_scale=1.0)
 
     cl_depth = np.where(instance["centerline"], depth_m, 0.0).astype(np.float32)
-    cl_points, _, _, _ = depth_to_point_cloud(cl_depth, intrinsics, depth_scale=1.0)
+    cl_points, cl_rows, cl_cols, _ = depth_to_point_cloud(cl_depth, intrinsics, depth_scale=1.0)
 
     if len(cl_points) < 3 or len(hose_points) < 3:
         return None
+
+    # Shift top-surface centerline inward along -normal by hose radius to reach cylinder axis.
+    hose_radius_m = max(float(hose_diameter_m) * 0.5, 0.0)
+    cl_normals = instance["normals"][cl_rows, cl_cols]
+    axis_points = (cl_points - hose_radius_m * cl_normals).astype(np.float32)
 
     # Sort centerline points along its dominant PCA axis to find the midpoint.
     cl_mean = cl_points.mean(axis=0)
@@ -234,7 +248,7 @@ def estimate_hose_pose_3d(depth_m: np.ndarray, instance: dict, intrinsics):
     origin = cl_points[mid_idx]
 
     # Approach Z-axis: average inward normal (pointing +Z away from camera).
-    mean_normal = instance["normals"][instance["centerline"]].mean(axis=0)
+    mean_normal = cl_normals.mean(axis=0)
     z_axis = -mean_normal  # normals point toward camera (-Z), flip to approach into hose (+Z)
     if np.dot(z_axis, np.array([0.0, 0.0, 1.0])) < 0:
         z_axis = -z_axis
@@ -258,10 +272,211 @@ def estimate_hose_pose_3d(depth_m: np.ndarray, instance: dict, intrinsics):
         "id": instance["id"],
         "hose_points": hose_points,
         "centerline_points": cl_points,
+        "axis_points": axis_points,
         "pose_camera": pose,
         "xyzrxryrz": xyzrxryrz,
         "radius_px": instance["radius_px"],
         "median_depth_m": instance["median_depth_m"],
+    }
+
+
+# endregion
+
+
+# region OpenPLX Synthetic Centerline & RANSAC Fitting
+def _order_chain_points(points: np.ndarray) -> np.ndarray:
+    """Order 3D box centers along the shortest nearest-neighbor chain."""
+    n = len(points)
+    if n <= 2:
+        return points.copy()
+
+    dist_mat = np.linalg.norm(points[:, None, :] - points[None, :, :], axis=-1)
+    best_order = None
+    best_length = np.inf
+
+    for start in range(n):
+        visited = [start]
+        remaining = set(range(n)) - {start}
+        total_len = 0.0
+        curr = start
+        while remaining:
+            nxt = min(remaining, key=lambda idx: dist_mat[curr, idx])
+            total_len += float(dist_mat[curr, nxt])
+            visited.append(nxt)
+            remaining.remove(nxt)
+            curr = nxt
+        if total_len < best_length:
+            best_length = total_len
+            best_order = visited
+
+    return points[best_order]
+
+
+def load_openplx_centerline(openplx_path: Path, sample_spacing_m: float = 0.002):
+    """Parse collision box centers from an OpenPLX file and sample a dense 1D centerline.
+
+    Returns:
+        centerline_pts: (M, 3) float32 densely sampled synthetic 1D centerline (m).
+        ordered_centers: (N, 3) float32 ordered collision cuboid/cylinder centers (m).
+    """
+    text = Path(openplx_path).read_text(encoding="utf-8")
+    pattern = re.compile(
+        r"(\w+)\s+is\s+Physics3D\.Geometries\.Box:\s*"
+        r"local_transform\.position:\s*\{([^}]+)\}\s*"
+        r"local_transform\.rotation:\s*\{([^}]+)\}\s*"
+        r"size:\s*\{([^}]+)\}"
+    )
+    centers = []
+    for _, pos_str, _, _ in pattern.findall(text):
+        centers.append([float(v.strip()) for v in pos_str.split(",")])
+
+    if len(centers) < 2:
+        raise ValueError(f"Expected at least 2 Physics3D.Geometries.Box entries in {openplx_path}.")
+
+    ordered = _order_chain_points(np.asarray(centers, dtype=np.float32))
+    sampled = [ordered[0:1]]
+    for i in range(len(ordered) - 1):
+        p0, p1 = ordered[i], ordered[i + 1]
+        seg_len = float(np.linalg.norm(p1 - p0))
+        steps = max(2, int(np.ceil(seg_len / max(sample_spacing_m, 1e-4))))
+        t = np.linspace(0.0, 1.0, steps + 1, dtype=np.float32)[1:, None]
+        sampled.append(p0[None, :] + t * (p1 - p0)[None, :])
+
+    centerline_pts = np.vstack(sampled).astype(np.float32)
+    return centerline_pts, ordered
+
+
+def _kabsch_rigid_transform(src: np.ndarray, dst: np.ndarray):
+    """Compute rigid (R, t) minimizing ||(src @ R.T + t) - dst||^2 with det(R) = +1."""
+    src_mean = src.mean(axis=0)
+    dst_mean = dst.mean(axis=0)
+    H = (src - src_mean).T @ (dst - dst_mean)
+    U, _, Vt = np.linalg.svd(H)
+    R = Vt.T @ U.T
+    if np.linalg.det(R) < 0:
+        Vt[-1, :] *= -1.0
+        R = Vt.T @ U.T
+    t = dst_mean - R @ src_mean
+    return R, t
+
+
+def fit_centerline_ransac_icp(
+    obs_points: np.ndarray,
+    model_points: np.ndarray,
+    inlier_thresh_m: float = 0.008,
+    dist_tol_m: float = 0.006,
+    max_iterations: int = 600,
+    icp_iterations: int = 25,
+    max_obs_points: int = 150,
+    seed: int = 0,
+):
+    """Fit a rigid 3D synthetic 1D centerline to an observed (possibly occluded) 1D centerline.
+
+    Returns a dict with:
+        T_model_to_cam: (4, 4) float64 transform mapping model -> camera frame.
+        fitted_centerline: (M, 3) float32 transformed synthetic centerline in camera frame.
+        inlier_ratio: Fraction of observed centerline points within ``inlier_thresh_m``.
+        rmse_m: Root-mean-square error (m) over inlier observed points.
+    """
+    obs = np.asarray(obs_points, dtype=np.float64).reshape(-1, 3)
+    model = np.asarray(model_points, dtype=np.float64).reshape(-1, 3)
+    if len(obs) < 3 or len(model) < 3:
+        return None
+
+    rng = np.random.default_rng(seed)
+    if len(obs) > max_obs_points:
+        obs = obs[np.linspace(0, len(obs) - 1, max_obs_points, dtype=int)]
+
+    tree_model = cKDTree(model)
+    d_model = np.linalg.norm(model[:, None, :] - model[None, :, :], axis=-1)
+    d_obs = np.linalg.norm(obs[:, None, :] - obs[None, :, :], axis=-1)
+
+    obs_span = float(d_obs.max())
+    min_pair_dist = min(0.02, 0.25 * obs_span)
+
+    best_R = np.eye(3, dtype=np.float64)
+    best_t = model.mean(axis=0) - obs.mean(axis=0)
+    best_score = (-1, -np.inf)
+
+    n_obs = len(obs)
+    for _ in range(max_iterations):
+        i1, i2, i3 = rng.choice(n_obs, 3, replace=False)
+        d12 = d_obs[i1, i2]
+        d23 = d_obs[i2, i3]
+        d13 = d_obs[i1, i3]
+        if min(d12, d23, d13) < min_pair_dist:
+            continue
+
+        # Find model pairs matching d12
+        j1_arr, j2_arr = np.nonzero(np.abs(d_model - d12) <= dist_tol_m)
+        if len(j1_arr) == 0:
+            continue
+
+        pick = int(rng.integers(len(j1_arr)))
+        j1, j2 = int(j1_arr[pick]), int(j2_arr[pick])
+
+        # Find a third model point j3 matching both d13 and d23
+        j3_candidates = np.nonzero(
+            (np.abs(d_model[j1] - d13) <= dist_tol_m)
+            & (np.abs(d_model[j2] - d23) <= dist_tol_m)
+        )[0]
+        if len(j3_candidates) == 0:
+            continue
+        j3 = int(j3_candidates[int(rng.integers(len(j3_candidates)))])
+
+        src_tri = obs[[i1, i2, i3]]
+        dst_tri = model[[j1, j2, j3]]
+        R, t = _kabsch_rigid_transform(src_tri, dst_tri)
+
+        dists, _ = tree_model.query(obs @ R.T + t)
+        inliers = dists <= inlier_thresh_m
+        count = int(inliers.sum())
+        if count == 0:
+            continue
+        score = (count, -float(dists[inliers].mean()))
+        if score > best_score:
+            best_score = score
+            best_R, best_t = R, t
+
+    # Refine obs -> model transform with ICP on inliers
+    R, t = best_R, best_t
+    icp_gate = max(2.0 * inlier_thresh_m, 0.015)
+    for _ in range(icp_iterations):
+        transformed = obs @ R.T + t
+        dists, nn_idx = tree_model.query(transformed)
+        mask = dists <= icp_gate
+        if int(mask.sum()) < 3:
+            break
+        R_new, t_new = _kabsch_rigid_transform(obs[mask], model[nn_idx[mask]])
+        if np.allclose(R_new, R, atol=1e-5) and np.allclose(t_new, t, atol=1e-5):
+            R, t = R_new, t_new
+            break
+        R, t = R_new, t_new
+
+    final_dists, _ = tree_model.query(obs @ R.T + t)
+    final_inliers = final_dists <= inlier_thresh_m
+    inlier_ratio = float(final_inliers.mean())
+    rmse_m = (
+        float(np.sqrt(np.mean(final_dists[final_inliers] ** 2)))
+        if np.any(final_inliers)
+        else float(np.sqrt(np.mean(final_dists ** 2)))
+    )
+
+    # Invert obs -> model to obtain model -> camera
+    T_obs_to_model = np.eye(4, dtype=np.float64)
+    T_obs_to_model[:3, :3] = R
+    T_obs_to_model[:3, 3] = t
+    T_model_to_cam = np.linalg.inv(T_obs_to_model)
+
+    R_m2c = T_model_to_cam[:3, :3]
+    t_m2c = T_model_to_cam[:3, 3]
+    fitted_centerline = (model @ R_m2c.T + t_m2c).astype(np.float32)
+
+    return {
+        "T_model_to_cam": T_model_to_cam,
+        "fitted_centerline": fitted_centerline,
+        "inlier_ratio": inlier_ratio,
+        "rmse_m": rmse_m,
     }
 
 
@@ -297,6 +512,12 @@ def make_table_plane_mesh(origin: np.ndarray, normal: np.ndarray, size: float = 
 
 
 def run(args):
+    model_centerline, model_box_centers = load_openplx_centerline(args.hose_model)
+    print(
+        f"Loaded synthetic hose centerline from {args.hose_model.name}: "
+        f"{len(model_box_centers)} box centers -> {len(model_centerline)} centerline pts."
+    )
+
     print("Loading Fast-FoundationStereo (first inference is slow)...")
     model = FastFoundationStereo()
     camera = RealSenseStereoCamera(args.width, args.height, args.fps, args.emitter)
@@ -311,6 +532,7 @@ def run(args):
         show_table = server.gui.add_checkbox("Table Plane", initial_value=True)
         show_hoses = server.gui.add_checkbox("Segmented Hoses", initial_value=True)
         show_centerlines = server.gui.add_checkbox("1D Centerlines", initial_value=True)
+        show_fitted = server.gui.add_checkbox("Fitted Synthetic Centerline", initial_value=True)
         point_size = server.gui.add_slider(
             "Point size", min=0.0005, max=0.01, step=0.0005, initial_value=0.002
         )
@@ -339,6 +561,7 @@ def run(args):
         "scene": None,
         "table_plane": None,
         "hoses": [],
+        "fitted": None,
     }
     capture_requested = threading.Event()
     resegment_requested = threading.Event()
@@ -413,7 +636,32 @@ def run(args):
                 axes_radius=0.002,
             )
 
-    for handle in (show_scene, show_table, show_hoses, show_centerlines, point_size):
+        if state["fitted"] is not None:
+            fit = state["fitted"]
+            server.scene.add_point_cloud(
+                "/fitted_centerline",
+                points=fit["fitted_centerline"],
+                colors=(0, 255, 255),
+                point_size=point_size.value * 2.5,
+                point_shape="rounded",
+                visible=show_fitted.value,
+            )
+            server.scene.add_point_cloud(
+                "/fitted_box_centers",
+                points=fit["fitted_box_centers"],
+                colors=(255, 255, 0),
+                point_size=point_size.value * 4.0,
+                point_shape="circle",
+                visible=show_fitted.value,
+            )
+        else:
+            for name in ("/fitted_centerline", "/fitted_box_centers"):
+                try:
+                    server.scene.remove_by_name(name)
+                except Exception:
+                    pass
+
+    for handle in (show_scene, show_table, show_hoses, show_centerlines, show_fitted, point_size):
         handle.on_update(redraw)
     recompute_btn.on_click(lambda _: resegment_requested.set())
     recapture.on_click(lambda _: capture_requested.set())
@@ -483,10 +731,39 @@ def run(args):
                 )
                 hoses = []
                 for inst in instances:
-                    pose_info = estimate_hose_pose_3d(depth_m, inst, camera.intrinsics)
+                    pose_info = estimate_hose_pose_3d(
+                        depth_m,
+                        inst,
+                        camera.intrinsics,
+                        hose_diameter_m=args.hose_diameter,
+                    )
                     if pose_info is not None:
                         hoses.append(pose_info)
+
+                # Order by distance to camera (closest hose first)
+                hoses.sort(key=lambda item: float(item["pose_camera"][2, 3]))
                 state["hoses"] = hoses
+
+                fitted = None
+                if hoses:
+                    t_fit = time.perf_counter()
+                    fit_res = fit_centerline_ransac_icp(
+                        hoses[0]["axis_points"],
+                        model_centerline,
+                    )
+                    fit_ms = (time.perf_counter() - t_fit) * 1000.0
+                    if fit_res is not None:
+                        T_m2c = fit_res["T_model_to_cam"]
+                        fit_res["fitted_box_centers"] = (
+                            model_box_centers @ T_m2c[:3, :3].T + T_m2c[:3, 3]
+                        ).astype(np.float32)
+                        fitted = fit_res
+                        print(
+                            f"RANSAC+ICP fitted {args.hose_model.name} to closest hose in {fit_ms:.1f} ms "
+                            f"(inliers={100.0 * fit_res['inlier_ratio']:.1f}%, rmse={fit_res['rmse_m'] * 1000.0:.2f} mm)."
+                        )
+                state["fitted"] = fitted
+
                 print(
                     f"Segmented {len(hoses)} hose(s) "
                     f"(jump={depth_jump_slider.value:.4f}, "
@@ -514,6 +791,12 @@ def parse_args():
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Enable the IR dot projector.",
+    )
+    parser.add_argument(
+        "--hose-model",
+        type=Path,
+        default=DEFAULT_HOSE_MODEL,
+        help="Path to the OpenPLX hose collision model (default: assets/hoses/part_c.openplx).",
     )
     parser.add_argument("--hose-diameter", type=float, default=0.015, help="Known hose diameter (m).")
     parser.add_argument("--z-min", type=float, default=0.15, help="Min valid depth (m).")
