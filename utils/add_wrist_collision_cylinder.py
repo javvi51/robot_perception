@@ -23,14 +23,15 @@ def add_wrist_cylinder(
     z_offset: float = 0.0,
     sections: int = 32,
     include_camera: bool = False,
-    camera_radius: float = 0.015,
     camera_length: float = 0.09,
+    camera_depth: float = 0.03,
+    camera_height: float | None = None,
     camera_x_offset: float = 0.0,
     camera_y_offset: float = 0.06,
     camera_z_offset: float = 0.0,
     include_visual: bool = False,
 ):
-    """Append a wrist collision cylinder (and optional camera cylinder) to coll_mesh.obj."""
+    """Append a wrist collision cylinder (and optional camera cuboid) to coll_mesh.obj."""
     coll_path = gripper_dir / "coll_mesh.obj"
     base_backup_path = gripper_dir / "coll_mesh_base.obj"
 
@@ -47,18 +48,14 @@ def add_wrist_cylinder(
     cylinder.apply_translation([0.0, 0.0, z_base_top - height / 2.0])
     extra_meshes = [cylinder]
 
+    cam_z_height = height / 2.0 if camera_height is None else float(camera_height)
     if include_camera:
-        # Camera cylinder oriented along X, centered at (camera_x_offset, camera_y_offset, z_base_top + camera_z_offset)
-        camera_cyl = trimesh.creation.cylinder(
-            radius=camera_radius, height=camera_length, sections=sections
+        # Camera cuboid extending upward (-Z) from the flange for half the wrist cylinder height
+        camera_box = trimesh.creation.box(extents=[camera_length, camera_depth, cam_z_height])
+        camera_box.apply_translation(
+            [camera_x_offset, camera_y_offset, z_base_top + camera_z_offset - cam_z_height / 2.0]
         )
-        camera_cyl.apply_transform(
-            trimesh.transformations.rotation_matrix(np.pi / 2.0, [0.0, 1.0, 0.0])
-        )
-        camera_cyl.apply_translation(
-            [camera_x_offset, camera_y_offset, z_base_top + camera_z_offset]
-        )
-        extra_meshes.append(camera_cyl)
+        extra_meshes.append(camera_box)
 
     merged_coll = trimesh.util.concatenate([base_mesh, *extra_meshes])
     merged_coll.export(coll_path)
@@ -66,9 +63,11 @@ def add_wrist_cylinder(
     print(f"Updated collision mesh: {coll_path}")
     print(f"  Wrist cylinder: radius={radius:.4f} m, height={height:.4f} m, Z range=[{z_base_top - height:.4f}, {z_base_top:.4f}] m")
     if include_camera:
+        z_cam_top = z_base_top + camera_z_offset
         print(
-            f"  Camera cylinder: radius={camera_radius:.4f} m, length={camera_length:.4f} m (along X), "
-            f"center=[{camera_x_offset:.4f}, {camera_y_offset:.4f}, {z_base_top + camera_z_offset:.4f}] m"
+            f"  Camera cuboid: extents=[{camera_length:.4f}, {camera_depth:.4f}, {cam_z_height:.4f}] m, "
+            f"center=[{camera_x_offset:.4f}, {camera_y_offset:.4f}, {z_cam_top - cam_z_height / 2.0:.4f}] m, "
+            f"Z range=[{z_cam_top - cam_z_height:.4f}, {z_cam_top:.4f}] m"
         )
     print(f"  New coll_mesh bounds: {np.round(merged_coll.bounds, 4).tolist()}")
 
@@ -86,21 +85,22 @@ def add_wrist_cylinder(
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="Add a wrist/forearm collision cylinder (and optional camera cylinder) to a gripper mesh."
+        description="Add a wrist/forearm collision cylinder (and optional camera cuboid) to a gripper mesh."
     )
     parser.add_argument("--gripper", default="robotiq_hande_ext", help="Gripper directory name under x_grippers.")
     parser.add_argument("--grippers-dir", type=Path, default=DEFAULT_GRIPPERS_DIR, help="Path to x_grippers directory.")
     parser.add_argument("--radius", type=float, default=0.04, help="Wrist cylinder radius in meters (default: 0.04 m).")
     parser.add_argument("--height", type=float, default=0.15, help="Wrist cylinder height in meters extending in -Z (default: 0.15 m).")
     parser.add_argument("--z-offset", type=float, default=0.0, help="Optional Z offset from base min-Z in meters.")
-    parser.add_argument("--sections", type=int, default=32, help="Number of radial segments for the cylinders.")
-    parser.add_argument("--include-camera", action="store_true", help="Also add a collision cylinder for the flange-mounted camera.")
-    parser.add_argument("--camera-radius", type=float, default=0.015, help="Camera cylinder radius in meters (default: 0.015 m).")
-    parser.add_argument("--camera-length", type=float, default=0.09, help="Camera cylinder length along X in meters (default: 0.09 m).")
+    parser.add_argument("--sections", type=int, default=32, help="Number of radial segments for the wrist cylinder.")
+    parser.add_argument("--include-camera", action="store_true", help="Also add a collision cuboid for the flange-mounted camera.")
+    parser.add_argument("--camera-length", type=float, default=0.09, help="Camera cuboid length along X in meters (default: 0.09 m).")
+    parser.add_argument("--camera-depth", type=float, default=0.03, help="Camera cuboid thickness along Y in meters (default: 0.03 m).")
+    parser.add_argument("--camera-height", type=float, default=None, help="Camera cuboid height along -Z in meters (default: half of --height).")
     parser.add_argument("--camera-x-offset", type=float, default=0.0, help="Camera center X offset in meters (default: 0.0 m).")
     parser.add_argument("--camera-y-offset", type=float, default=0.06, help="Camera center Y offset in meters (default: 0.06 m).")
-    parser.add_argument("--camera-z-offset", type=float, default=0.0, help="Camera center Z offset from flange in meters (default: 0.0 m).")
-    parser.add_argument("--include-visual", action="store_true", help="Also append the cylinders to vis_mesh.obj.")
+    parser.add_argument("--camera-z-offset", type=float, default=0.0, help="Camera bottom Z offset from flange in meters (default: 0.0 m).")
+    parser.add_argument("--include-visual", action="store_true", help="Also append the collision volumes to vis_mesh.obj.")
     return parser.parse_args()
 
 
@@ -113,8 +113,9 @@ if __name__ == "__main__":
         z_offset=args.z_offset,
         sections=args.sections,
         include_camera=args.include_camera,
-        camera_radius=args.camera_radius,
         camera_length=args.camera_length,
+        camera_depth=args.camera_depth,
+        camera_height=args.camera_height,
         camera_x_offset=args.camera_x_offset,
         camera_y_offset=args.camera_y_offset,
         camera_z_offset=args.camera_z_offset,

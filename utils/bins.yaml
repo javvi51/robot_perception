@@ -43,7 +43,7 @@ bins:
     latch_offset_in_tag_m: [0.0, 0.049, 0.004]  # [dx, dy, dz] (m) from side AprilTag center to rim latching point
     dimensions:
       length: 0.39
-      width: 0.29
+      width: 0.26
       height: 0.195
     parameters:
       taper_angle: 5.0
