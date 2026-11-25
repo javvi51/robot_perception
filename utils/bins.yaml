@@ -42,7 +42,7 @@ bins:
     part: "part_b"
     latch_offset_in_tag_m: [0.0, 0.049, 0.004]  # [dx, dy, dz] (m) from side AprilTag center to rim latching point
     dimensions:
-      length: 0.39
+      length: 0.37
       width: 0.26
       height: 0.195
     parameters:
@@ -53,15 +53,15 @@ bins:
 
   - tag_id: 4
     side_tag_id: 5
-    name: "transparent"
+    name: "box_b"
     part: "part_b"
     latch_offset_in_tag_m: [0.0, 0.049, 0.004]  # [dx, dy, dz] (m) from side AprilTag center to rim latching point
     dimensions:
-      length: 0.54
-      width: 0.365
-      height: 0.32
+      length: 0.495
+      width: 0.30
+      height: 0.175
     parameters:
-      taper_angle: 3.0
+      taper_angle: 0.0
       cutout: false     # Full walls all around
       cutout_height: 0.09
       taper2: 4.0      

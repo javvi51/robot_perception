@@ -27,7 +27,9 @@ from graspgenx.utils.viser_utils import (
 from realsense_demo import (
     DEFAULT_COLLISION_THRESHOLD_M,
     DEFAULT_GRASP_THRESHOLD,
+    DEFAULT_MAX_APPROACH_ANGLE_DEG,
     DEFAULT_MAX_SCENE_POINTS,
+    DEFAULT_MIN_GRASP_OBJECT_POINTS,
     DEFAULT_NUM_BIN_POINTS,
     DEFAULT_NUM_COLLISION_SAMPLES,
     DEFAULT_NUM_GRASPS,
@@ -41,6 +43,7 @@ from realsense_demo import (
     run_grasp_estimation,
     sample_bin_collision_points,
     segment_frame_to_point_clouds,
+    select_next_collision_free_object,
     transform_poses,
     visualize_frame_and_grasps,
 )
@@ -266,6 +269,7 @@ class PerceptionService:
         self._rs_align = None
         self._rs_temporal_filter = None
         self._rs_hole_filling_filter = None
+        self._bin_picking_cache = None
 
     def init_visualizer(self):
         """Start the Viser web server (default localhost:8085) with live status and segmentation corner panel."""
@@ -629,92 +633,31 @@ class PerceptionService:
             },
         }
 
-    def bin_picking(self, part=None):
-        """Run the bin-picking perception pipeline (scene_mode='bin') and return grasps for the top FastSAM object."""
-        t0 = time.perf_counter()
-        self.load_models()
-
-        # 1. Capture stereo IR frame and predict Fast-FoundationStereo depth
-        self._set_state("bin-picking: fastfoundation-stereo", f"Capturing stereo IR (part={part or 'any'})...")
-        t_capture = time.perf_counter()
-        color_image, depth_image, intrinsics, depth_scale = self.capture_stereo_frame()
-        capture_ffs_ms = (time.perf_counter() - t_capture) * 1000.0
-
-        # 2. Filter scene in bin mode (matching requested part if provided) and segment objects with FastSAM
-        self._set_state("bin-picking: bin-filter", f"Detecting bin AprilTag (part={part or 'any'})...")
-        t_sam = time.perf_counter()
-        _, filtered_depth, keep_mask, scene_geometry = filter_scene_frame(
-            color_image, depth_image, intrinsics, depth_scale, scene_mode="bin", part_name=part
-        )
-        if not isinstance(scene_geometry, dict) or not {"vertices_camera", "z_axis_camera"}.issubset(scene_geometry):
-            target_desc = f" for part '{part}'" if part else ""
-            raise RuntimeError(f"Requested bin AprilTag{target_desc} was not detected in the frame.")
-        camera_to_planner = camera_to_planner_transform("bin", scene_geometry)
-
-        self._set_state("bin-picking: fastsam", "Segmenting objects inside bin...")
-        object_pcs, object_scores, object_masks = segment_frame_to_point_clouds(
-            self.fastsam_model,
-            color_image,
-            filtered_depth,
-            keep_mask,
-            intrinsics,
-            depth_scale,
-            self.device,
-            self.args.min_object_points,
-        )
-        object_pcs, object_scores, object_masks = filter_bin_background_objects(
-            object_pcs,
-            object_scores,
-            object_masks,
-            scene_geometry,
-            keep_mask,
-            camera_to_planner,
-        )
-        filtered_depth = project_unsegmented_to_bin_floor(
-            filtered_depth,
-            object_masks,
-            scene_geometry,
-            intrinsics,
-            depth_scale,
-            FLATTEN_HEIGHT
-        )
-        fastsam_ms = (time.perf_counter() - t_sam) * 1000.0
-
-        if self.vis is not None:
-            seg_rgb = render_segmentation_overlay(
-                color_image,
-                object_masks=object_masks,
-                object_scores=object_scores,
-                scene_geometry=scene_geometry,
-                intrinsics=intrinsics,
-                title=f"FastSAM: {len(object_pcs)} object(s)",
-            )
-            self._update_seg_image(seg_rgb)
-
-        # 3. Sample synthetic bin points and estimate grasps (highest-confidence object with fallback)
-        self._set_state("bin-picking: graspgenx", f"Estimating grasps for {len(object_pcs)} object(s)...")
-        t_grasp = time.perf_counter()
-        bin_collision_points = (
-            sample_bin_collision_points(scene_geometry, camera_to_planner, self.args.num_bin_points)
-            if isinstance(scene_geometry, dict) and "faces" in scene_geometry
-            else None
-        )
-        grasp_results = run_grasp_estimation(
-            object_pcs,
-            object_masks,
-            filtered_depth,
-            intrinsics,
-            depth_scale,
-            camera_to_planner,
-            self.grasp_sampler,
-            self.args,
-            bin_collision_points=bin_collision_points,
-            object_scores=object_scores,
-            gripper_surface_points=self.gripper_surface_points,
-        )
-        graspgenx_ms = (time.perf_counter() - t_grasp) * 1000.0
-        total_ms = (time.perf_counter() - t0) * 1000.0
-
+    def _format_bin_picking_response(
+        self,
+        *,
+        part,
+        scene_geometry,
+        object_pcs,
+        object_scores,
+        object_masks,
+        grasp_results,
+        color_image,
+        depth_image,
+        filtered_depth,
+        keep_mask,
+        intrinsics,
+        depth_scale,
+        camera_to_planner,
+        bin_collision_points,
+        capture_ffs_ms,
+        fastsam_ms,
+        graspgenx_ms,
+        total_ms,
+        reused_cache=False,
+        exhausted_cached_objects=False,
+    ):
+        """Extract top object grasps, trigger async Viser update, and build the bin-picking JSON response."""
         bin_center_pose, bin_center_xyzrxryrz = compute_bin_center_pose_tcp(
             scene_geometry, self.camera_to_tcp
         )
@@ -788,12 +731,13 @@ class PerceptionService:
 
             self._submit_vis(_vis_bin_picking)
 
+        mode_tag = "bin-picking (cached next obj)" if reused_cache else "bin-picking"
         self._set_state(
             "idle",
-            f"bin-picking done: {len(ranked_grasps)} grasp(s), obj={selected_object_idx} ({total_ms:.0f} ms)",
+            f"{mode_tag} done: {len(ranked_grasps)} grasp(s), obj={selected_object_idx} ({total_ms:.0f} ms)",
         )
         print(
-            f"[Timing] bin-picking [ms] — capture: {capture_ffs_ms:.1f} | filter+fastsam: {fastsam_ms:.1f} | "
+            f"[Timing] {mode_tag} [ms] — capture: {capture_ffs_ms:.1f} | filter+fastsam: {fastsam_ms:.1f} | "
             f"graspgenx: {graspgenx_ms:.1f} | total: {total_ms:.1f}",
             flush=True,
         )
@@ -806,6 +750,8 @@ class PerceptionService:
             "part": scene_geometry.get("part", part),
             "tag_id": scene_geometry.get("tag_id"),
             "bin_name": scene_geometry.get("bin_name"),
+            "reused_cache": bool(reused_cache),
+            "exhausted_cached_objects": bool(exhausted_cached_objects),
             "bin_center_pose": bin_center_pose.tolist(),
             "bin_center_xyzrxryrz": bin_center_xyzrxryrz,
             "num_segmented_objects": len(object_pcs),
@@ -827,6 +773,211 @@ class PerceptionService:
                 "total": round(total_ms, 2),
             },
         }
+
+    def bin_picking(self, part=None, success=True):
+        """Run bin-picking. When success=False, reuse the cached batch and collision-check the next untried object."""
+        t0 = time.perf_counter()
+        self.load_models()
+
+        if not success:
+            cache = self._bin_picking_cache
+            part_matches = (
+                cache is not None
+                and (part is None or cache["requested_part"] == part or cache["scene_geometry"].get("part") == part)
+            )
+            if not part_matches or cache["batch_state"] is None:
+                self._bin_picking_cache = None
+                total_ms = (time.perf_counter() - t0) * 1000.0
+                self._set_state("idle", f"bin-picking retry: no cached objects left ({total_ms:.0f} ms)")
+                return {
+                    "status": "ok",
+                    "service": "bin-picking",
+                    "scene_mode": "bin",
+                    "frame": "tcp",
+                    "part": part,
+                    "tag_id": None,
+                    "bin_name": None,
+                    "reused_cache": True,
+                    "exhausted_cached_objects": True,
+                    "bin_center_pose": None,
+                    "bin_center_xyzrxryrz": None,
+                    "num_segmented_objects": 0,
+                    "selected_object_index": None,
+                    "selected_object_fastsam_score": None,
+                    "obb_pose": None,
+                    "obb_xyzrxryrzlwh": None,
+                    "num_grasps": 0,
+                    "best_grasp_pose": None,
+                    "best_grasp_xyzrxryrz": None,
+                    "best_grasp_score": None,
+                    "grasps": [],
+                    "grasps_xyzrxryrz": [],
+                    "grasp_scores": [],
+                    "timing_ms": {
+                        "capture_and_ffs": 0.0,
+                        "fastsam_bin_filter": 0.0,
+                        "graspgenx": 0.0,
+                        "total": round(total_ms, 2),
+                    },
+                }
+
+            self._set_state("bin-picking: retry-next-object", "Checking collisions on next cached object...")
+            t_coll = time.perf_counter()
+            grasp_results = select_next_collision_free_object(cache["batch_state"], self.args)
+            coll_ms = (time.perf_counter() - t_coll) * 1000.0
+            total_ms = (time.perf_counter() - t0) * 1000.0
+            exhausted = not any(len(r[0]) > 0 for r in grasp_results)
+            if exhausted:
+                self._bin_picking_cache = None
+
+            return self._format_bin_picking_response(
+                part=part,
+                scene_geometry=cache["scene_geometry"],
+                object_pcs=cache["object_pcs"],
+                object_scores=cache["object_scores"],
+                object_masks=cache["object_masks"],
+                grasp_results=grasp_results,
+                color_image=cache["color_image"],
+                depth_image=cache["depth_image"],
+                filtered_depth=cache["filtered_depth"],
+                keep_mask=cache["keep_mask"],
+                intrinsics=cache["intrinsics"],
+                depth_scale=cache["depth_scale"],
+                camera_to_planner=cache["camera_to_planner"],
+                bin_collision_points=cache["bin_collision_points"],
+                capture_ffs_ms=0.0,
+                fastsam_ms=0.0,
+                graspgenx_ms=coll_ms,
+                total_ms=total_ms,
+                reused_cache=True,
+                exhausted_cached_objects=exhausted,
+            )
+
+        self._bin_picking_cache = None
+
+        # 1. Capture stereo IR frame and predict Fast-FoundationStereo depth
+        self._set_state("bin-picking: fastfoundation-stereo", f"Capturing stereo IR (part={part or 'any'})...")
+        t_capture = time.perf_counter()
+        color_image, depth_image, intrinsics, depth_scale = self.capture_stereo_frame()
+        capture_ffs_ms = (time.perf_counter() - t_capture) * 1000.0
+
+        # 2. Filter scene in bin mode (matching requested part if provided) and segment objects with FastSAM
+        self._set_state("bin-picking: bin-filter", f"Detecting bin AprilTag (part={part or 'any'})...")
+        t_sam = time.perf_counter()
+        _, filtered_depth, keep_mask, scene_geometry = filter_scene_frame(
+            color_image, depth_image, intrinsics, depth_scale, scene_mode="bin", part_name=part
+        )
+        if not isinstance(scene_geometry, dict) or not {"vertices_camera", "z_axis_camera"}.issubset(scene_geometry):
+            target_desc = f" for part '{part}'" if part else ""
+            raise RuntimeError(f"Requested bin AprilTag{target_desc} was not detected in the frame.")
+        camera_to_planner = camera_to_planner_transform("bin", scene_geometry)
+
+        self._set_state("bin-picking: fastsam", "Segmenting objects inside bin...")
+        object_pcs, object_scores, object_masks = segment_frame_to_point_clouds(
+            self.fastsam_model,
+            color_image,
+            filtered_depth,
+            keep_mask,
+            intrinsics,
+            depth_scale,
+            self.device,
+            self.args.min_object_points,
+        )
+        object_pcs, object_scores, object_masks = filter_bin_background_objects(
+            object_pcs,
+            object_scores,
+            object_masks,
+            scene_geometry,
+            keep_mask,
+            camera_to_planner,
+        )
+        filtered_depth = project_unsegmented_to_bin_floor(
+            filtered_depth,
+            object_masks,
+            scene_geometry,
+            intrinsics,
+            depth_scale,
+            FLATTEN_HEIGHT
+        )
+        fastsam_ms = (time.perf_counter() - t_sam) * 1000.0
+
+        if self.vis is not None:
+            seg_rgb = render_segmentation_overlay(
+                color_image,
+                object_masks=object_masks,
+                object_scores=object_scores,
+                scene_geometry=scene_geometry,
+                intrinsics=intrinsics,
+                title=f"FastSAM: {len(object_pcs)} object(s)",
+            )
+            self._update_seg_image(seg_rgb)
+
+        # 3. Sample synthetic bin points and estimate grasps (batched across objects, caching state for retries)
+        self._set_state("bin-picking: graspgenx", f"Estimating grasps for {len(object_pcs)} object(s)...")
+        t_grasp = time.perf_counter()
+        bin_collision_points = (
+            sample_bin_collision_points(scene_geometry, camera_to_planner, self.args.num_bin_points)
+            if isinstance(scene_geometry, dict) and "faces" in scene_geometry
+            else None
+        )
+        batch_holder = {}
+        grasp_results = run_grasp_estimation(
+            object_pcs,
+            object_masks,
+            filtered_depth,
+            intrinsics,
+            depth_scale,
+            camera_to_planner,
+            self.grasp_sampler,
+            self.args,
+            bin_collision_points=bin_collision_points,
+            object_scores=object_scores,
+            gripper_surface_points=self.gripper_surface_points,
+            out_batch_state=batch_holder,
+        )
+        graspgenx_ms = (time.perf_counter() - t_grasp) * 1000.0
+        total_ms = (time.perf_counter() - t0) * 1000.0
+
+        if "batch_state" in batch_holder:
+            self._bin_picking_cache = {
+                "requested_part": part,
+                "scene_geometry": scene_geometry,
+                "object_pcs": object_pcs,
+                "object_scores": object_scores,
+                "object_masks": object_masks,
+                "color_image": color_image,
+                "depth_image": depth_image,
+                "filtered_depth": filtered_depth,
+                "keep_mask": keep_mask,
+                "intrinsics": intrinsics,
+                "depth_scale": depth_scale,
+                "camera_to_planner": camera_to_planner,
+                "bin_collision_points": bin_collision_points,
+                "batch_state": batch_holder["batch_state"],
+            }
+
+        return self._format_bin_picking_response(
+            part=part,
+            scene_geometry=scene_geometry,
+            object_pcs=object_pcs,
+            object_scores=object_scores,
+            object_masks=object_masks,
+            grasp_results=grasp_results,
+            color_image=color_image,
+            depth_image=depth_image,
+            filtered_depth=filtered_depth,
+            keep_mask=keep_mask,
+            intrinsics=intrinsics,
+            depth_scale=depth_scale,
+            camera_to_planner=camera_to_planner,
+            bin_collision_points=bin_collision_points,
+            capture_ffs_ms=capture_ffs_ms,
+            fastsam_ms=fastsam_ms,
+            graspgenx_ms=graspgenx_ms,
+            total_ms=total_ms,
+            reused_cache=False,
+            exhausted_cached_objects=False,
+        )
 
     def hose_picking(self, part=None):
         """Run the hose-picking pipeline (scene_mode='bin') and return hose grasp poses in the TCP frame."""
@@ -975,6 +1126,7 @@ class PerceptionService:
     def handle_request(self, request):
         """Dispatch an incoming JSON request dictionary to the requested perception service."""
         part = None
+        success = True
         if isinstance(request, str):
             service = request.strip().lower()
         elif isinstance(request, dict):
@@ -982,13 +1134,19 @@ class PerceptionService:
             raw_part = request.get("part") or request.get("part_name")
             if raw_part is not None and str(raw_part).strip():
                 part = str(raw_part).strip()
+            if "success" in request and request["success"] is not None:
+                raw_success = request["success"]
+                if isinstance(raw_success, bool):
+                    success = raw_success
+                elif isinstance(raw_success, str):
+                    success = raw_success.strip().lower() not in ("false", "0", "no")
+                else:
+                    success = bool(raw_success)
         else:
             return {"status": "error", "message": f"Invalid request format: {type(request).__name__}"}
 
-        if service in ("warm-up", "warmup", "warm_up"):
-            return self.warmup()
         if service in ("bin-picking", "bin_picking", "binpicking"):
-            return self.bin_picking(part=part)
+            return self.bin_picking(part=part, success=success)
         if service in ("hose-picking", "hose_picking", "hosepicking"):
             return self.hose_picking(part=part)
         if service in ("pull_bin", "pull-bin", "pullbin"):
@@ -1029,11 +1187,10 @@ def parse_args():
     # ZMQ Server Configuration
     parser.add_argument("--host", default=DEFAULT_HOST, help="ZMQ bind host address.")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="ZMQ bind port.")
-    parser.add_argument("--warmup-on-start", action="store_true", help="Run warm-up immediately on startup.")
 
     # Model Paths & Configuration
     parser.add_argument("--fastsam-model", default=FASTSAM_DEFAULT_MODEL, help="FastSAM checkpoint path.")
-    parser.add_argument("--depth", choices=("nvidia", "intel"), default="intel", help="Depth source: 'nvidia' (Fast-FoundationStereo) or 'intel' (RealSense native depth).")
+    parser.add_argument("--depth", choices=("nvidia", "intel"), default="nvidia", help="Depth source: 'nvidia' (Fast-FoundationStereo) or 'intel' (RealSense native depth).")
     parser.add_argument("--ffs-model", type=Path, default=None, help="Optional local ONNX path for Fast-FoundationStereo.")
     parser.add_argument("--extrinsics", type=Path, default=DEFAULT_EXTRINSICS, help="YAML containing the camera-to-TCP transform.")
     parser.add_argument("--emitter", action=argparse.BooleanOptionalAction, default=True, help="Enable RealSense IR emitter.")
@@ -1052,12 +1209,24 @@ def parse_args():
     parser.add_argument("--num-grasps", type=int, default=DEFAULT_NUM_GRASPS)
     parser.add_argument("--topk-num-grasps", type=int, default=-1)
     parser.add_argument("--moe-num-yaws", type=int, default=36)
-    parser.add_argument("--moe-z-offsets-cm", default="-2,-1")
+    parser.add_argument("--moe-z-offsets-cm", default="-3,-2")
     parser.add_argument("--moe-outlier-threshold", type=float, default=0.014)
     parser.add_argument("--moe-obb-mode", choices=("advanced", "pca"), default="advanced")
     parser.add_argument("--moe-skip-obb-rule", choices=("auto", "never"), default="never")
-    parser.add_argument("--moe-obb-density", choices=("sparse", "dense", "dense-topandside"), default="dense")
-    parser.add_argument("--moe-obb-position-spacing-cm", type=float, default=1.2)
+    parser.add_argument("--moe-obb-density", choices=("sparse", "dense", "dense-topandside"), default="sparse")
+    parser.add_argument("--moe-obb-position-spacing-cm", type=float, default=2.0)
+    parser.add_argument(
+        "--max-approach-angle-deg",
+        type=float,
+        default=DEFAULT_MAX_APPROACH_ANGLE_DEG,
+        help="Max grasp approach tilt angle from vertical top-down in degrees (default: 60).",
+    )
+    parser.add_argument(
+        "--min-grasp-object-points",
+        type=int,
+        default=DEFAULT_MIN_GRASP_OBJECT_POINTS,
+        help="Min target-object points required strictly between the open gripper blades (default: 30).",
+    )
     parser.add_argument("--collision-threshold", type=float, default=DEFAULT_COLLISION_THRESHOLD_M)
     parser.add_argument("--num-collision-samples", type=int, default=DEFAULT_NUM_COLLISION_SAMPLES)
     parser.add_argument("--max-scene-points", type=int, default=DEFAULT_MAX_SCENE_POINTS)
@@ -1075,10 +1244,8 @@ def main():
     args = parse_args()
     service = PerceptionService(args)
     service.init_visualizer()
-    if args.warmup_on_start:
-        print("Running initial warm-up...")
-        result = service.warmup()
-        print(f"Warm-up complete: {result}")
+    print("Running startup warm-up...")
+    service.warmup()
     service.serve_forever()
 
 
