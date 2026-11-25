@@ -15,19 +15,21 @@ metric depth image, then segments individual hoses using geometric rules:
 
 import argparse
 from pathlib import Path
-import re
 import sys
 import threading
 import time
 
 import cv2
 import numpy as np
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import connected_components, dijkstra
 from scipy.spatial import cKDTree
+import trimesh
 import viser
 
 UTILS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = UTILS_DIR.parent
-DEFAULT_HOSE_MODEL = REPO_ROOT / "assets" / "hoses" / "part_c.openplx"
+DEFAULT_HOSE_MODEL = REPO_ROOT / "assets" / "hoses" / "part_c_new.stl"
 if str(UTILS_DIR) not in sys.path:
     sys.path.insert(0, str(UTILS_DIR))
 
@@ -268,6 +270,12 @@ def estimate_hose_pose_3d(
     rvec, _ = cv2.Rodrigues(pose[:3, :3])
     xyzrxryrz = np.concatenate((origin, rvec.reshape(3))).tolist()
 
+    center_u = float(np.mean(cl_cols))
+    center_v = float(np.mean(cl_rows))
+    dist_to_img_center_px = float(
+        np.hypot(center_u - float(intrinsics.width) * 0.5, center_v - float(intrinsics.height) * 0.5)
+    )
+
     return {
         "id": instance["id"],
         "hose_points": hose_points,
@@ -277,73 +285,85 @@ def estimate_hose_pose_3d(
         "xyzrxryrz": xyzrxryrz,
         "radius_px": instance["radius_px"],
         "median_depth_m": instance["median_depth_m"],
+        "dist_to_img_center_px": dist_to_img_center_px,
     }
 
 
 # endregion
 
 
-# region OpenPLX Synthetic Centerline & RANSAC Fitting
-def _order_chain_points(points: np.ndarray) -> np.ndarray:
-    """Order 3D box centers along the shortest nearest-neighbor chain."""
-    n = len(points)
-    if n <= 2:
-        return points.copy()
+# region Mesh Synthetic Centerline & RANSAC Fitting
+def load_mesh_centerline(
+    mesh_path: Path,
+    sample_spacing_m: float = 0.003,
+    n_surface_samples: int = 6000,
+    mesh_scale: float | None = None,
+) -> np.ndarray:
+    """Extract a smooth 1D centerline from a tubular mesh (.stl, .obj, .3mf).
 
-    dist_mat = np.linalg.norm(points[:, None, :] - points[None, :, :], axis=-1)
-    best_order = None
-    best_length = np.inf
-
-    for start in range(n):
-        visited = [start]
-        remaining = set(range(n)) - {start}
-        total_len = 0.0
-        curr = start
-        while remaining:
-            nxt = min(remaining, key=lambda idx: dist_mat[curr, idx])
-            total_len += float(dist_mat[curr, nxt])
-            visited.append(nxt)
-            remaining.remove(nxt)
-            curr = nxt
-        if total_len < best_length:
-            best_length = total_len
-            best_order = visited
-
-    return points[best_order]
-
-
-def load_openplx_centerline(openplx_path: Path, sample_spacing_m: float = 0.002):
-    """Parse collision box centers from an OpenPLX file and sample a dense 1D centerline.
-
-    Returns:
-        centerline_pts: (M, 3) float32 densely sampled synthetic 1D centerline (m).
-        ordered_centers: (N, 3) float32 ordered collision cuboid/cylinder centers (m).
+    Samples surface points, builds a k-NN geodesic graph, finds the two tube
+    endpoints via double-sweep Dijkstra, and computes cross-section centroids
+    of geodesic level-set slices along the tube. Automatically converts mm to m
+    when mesh extents exceed 5.0 units and ``mesh_scale`` is not specified.
     """
-    text = Path(openplx_path).read_text(encoding="utf-8")
-    pattern = re.compile(
-        r"(\w+)\s+is\s+Physics3D\.Geometries\.Box:\s*"
-        r"local_transform\.position:\s*\{([^}]+)\}\s*"
-        r"local_transform\.rotation:\s*\{([^}]+)\}\s*"
-        r"size:\s*\{([^}]+)\}"
-    )
+    mesh_path = Path(mesh_path)
+    mesh = trimesh.load(str(mesh_path), force="mesh")
+    if not isinstance(mesh, trimesh.Trimesh) or len(mesh.vertices) < 4:
+        raise ValueError(f"Failed to load a valid triangle mesh from {mesh_path}")
+
+    if mesh_scale is None:
+        if float(np.max(mesh.extents)) > 5.0:
+            mesh_scale = 0.001
+            print(f"Auto-scaling {mesh_path.name} from mm to m (scale={mesh_scale}).")
+        else:
+            mesh_scale = 1.0
+    if mesh_scale != 1.0:
+        mesh = mesh.copy()
+        mesh.apply_scale(float(mesh_scale))
+
+    pts, _ = trimesh.sample.sample_surface(mesh, n_surface_samples, seed=0)
+    pts = np.asarray(pts, dtype=np.float64)
+
+    tree = cKDTree(pts)
+    k = 14
+    dists, nbrs = tree.query(pts, k=k)
+    rows = np.repeat(np.arange(len(pts)), k - 1)
+    cols = nbrs[:, 1:].ravel()
+    weights = dists[:, 1:].ravel()
+    graph = csr_matrix((weights, (rows, cols)), shape=(len(pts), len(pts)))
+    graph = graph.maximum(graph.T)
+
+    n_comp, labels = connected_components(graph, directed=False)
+    if n_comp > 1:
+        main_label = int(np.bincount(labels).argmax())
+        keep = labels == main_label
+        pts = pts[keep]
+        graph = graph[keep][:, keep]
+
+    # Double-sweep Dijkstra to find the two geodesic endpoints of the tube
+    d0 = dijkstra(graph, directed=False, indices=0)
+    end_a = int(np.argmax(d0))
+    d_a = dijkstra(graph, directed=False, indices=end_a)
+    max_d = float(d_a.max())
+
+    n_bins = max(8, int(np.ceil(max_d / max(sample_spacing_m, 1e-4))))
+    edges = np.linspace(0.0, max_d, n_bins + 1)
     centers = []
-    for _, pos_str, _, _ in pattern.findall(text):
-        centers.append([float(v.strip()) for v in pos_str.split(",")])
+    for i in range(n_bins):
+        mask = (d_a >= edges[i]) & (d_a <= edges[i + 1])
+        if np.count_nonzero(mask) >= 5:
+            centers.append(pts[mask].mean(axis=0))
 
-    if len(centers) < 2:
-        raise ValueError(f"Expected at least 2 Physics3D.Geometries.Box entries in {openplx_path}.")
+    if len(centers) < 3:
+        raise RuntimeError(f"Could not extract a valid 1D centerline from {mesh_path}")
 
-    ordered = _order_chain_points(np.asarray(centers, dtype=np.float32))
-    sampled = [ordered[0:1]]
-    for i in range(len(ordered) - 1):
-        p0, p1 = ordered[i], ordered[i + 1]
-        seg_len = float(np.linalg.norm(p1 - p0))
-        steps = max(2, int(np.ceil(seg_len / max(sample_spacing_m, 1e-4))))
-        t = np.linspace(0.0, 1.0, steps + 1, dtype=np.float32)[1:, None]
-        sampled.append(p0[None, :] + t * (p1 - p0)[None, :])
+    centerline = np.asarray(centers, dtype=np.float32)
+    if len(centerline) >= 5:
+        smooth = centerline.copy()
+        smooth[1:-1] = 0.25 * centerline[:-2] + 0.5 * centerline[1:-1] + 0.25 * centerline[2:]
+        centerline = smooth
 
-    centerline_pts = np.vstack(sampled).astype(np.float32)
-    return centerline_pts, ordered
+    return centerline
 
 
 def _kabsch_rigid_transform(src: np.ndarray, dst: np.ndarray):
@@ -512,14 +532,18 @@ def make_table_plane_mesh(origin: np.ndarray, normal: np.ndarray, size: float = 
 
 
 def run(args):
-    model_centerline, model_box_centers = load_openplx_centerline(args.hose_model)
+    model_centerline = load_mesh_centerline(args.hose_model)
+    arc_len_cm = float(np.linalg.norm(np.diff(model_centerline, axis=0), axis=1).sum()) * 100.0
     print(
-        f"Loaded synthetic hose centerline from {args.hose_model.name}: "
-        f"{len(model_box_centers)} box centers -> {len(model_centerline)} centerline pts."
+        f"Extracted synthetic hose centerline from {args.hose_model.name}: "
+        f"{len(model_centerline)} pts (arc length {arc_len_cm:.1f} cm)."
     )
 
-    print("Loading Fast-FoundationStereo (first inference is slow)...")
-    model = FastFoundationStereo()
+    print(f"Depth source: {args.depth}")
+    model = None
+    if args.depth == "nvidia":
+        print("Loading Fast-FoundationStereo (first inference is slow)...")
+        model = FastFoundationStereo(onnx_path=args.ffs_model)
     camera = RealSenseStereoCamera(args.width, args.height, args.fps, args.emitter)
 
     server = viser.ViserServer(port=args.viser_port)
@@ -646,20 +670,11 @@ def run(args):
                 point_shape="rounded",
                 visible=show_fitted.value,
             )
-            server.scene.add_point_cloud(
-                "/fitted_box_centers",
-                points=fit["fitted_box_centers"],
-                colors=(255, 255, 0),
-                point_size=point_size.value * 4.0,
-                point_shape="circle",
-                visible=show_fitted.value,
-            )
         else:
-            for name in ("/fitted_centerline", "/fitted_box_centers"):
-                try:
-                    server.scene.remove_by_name(name)
-                except Exception:
-                    pass
+            try:
+                server.scene.remove_by_name("/fitted_centerline")
+            except Exception:
+                pass
 
     for handle in (show_scene, show_table, show_hoses, show_centerlines, show_fitted, point_size):
         handle.on_update(redraw)
@@ -671,14 +686,18 @@ def run(args):
             if capture_requested.is_set():
                 capture_requested.clear()
                 recapture.disabled = True
-                print("Capturing stereo IR frame...")
-                left_ir, right_ir, _ = camera.capture()
+                print("Capturing RealSense frame...")
+                left_ir, right_ir, rs_vertices = camera.capture()
 
                 t0 = time.perf_counter()
-                depth_m = ffs_depth_from_stereo(
-                    model, left_ir, right_ir, camera.intrinsics, camera.baseline_m
-                )
-                print(f"Fast-FoundationStereo depth: {(time.perf_counter() - t0) * 1000.0:.0f} ms")
+                if args.depth == "nvidia":
+                    depth_m = ffs_depth_from_stereo(
+                        model, left_ir, right_ir, camera.intrinsics, camera.baseline_m
+                    )
+                    print(f"Fast-FoundationStereo depth: {(time.perf_counter() - t0) * 1000.0:.0f} ms")
+                else:
+                    depth_m = rs_vertices[:, 2].reshape(left_ir.shape).astype(np.float32)
+                    print(f"RealSense native depth: {(time.perf_counter() - t0) * 1000.0:.1f} ms")
 
                 # Crop to [z_min, z_max] and optionally segment out the dominant table plane
                 cropped_depth = np.where(
@@ -740,27 +759,26 @@ def run(args):
                     if pose_info is not None:
                         hoses.append(pose_info)
 
-                # Order by distance to camera (closest hose first)
-                hoses.sort(key=lambda item: float(item["pose_camera"][2, 3]))
+                # Order by distance to image center (closest to image center first)
+                hoses.sort(key=lambda item: item["dist_to_img_center_px"])
                 state["hoses"] = hoses
 
                 fitted = None
                 if hoses:
+                    target_hose = hoses[0]
                     t_fit = time.perf_counter()
                     fit_res = fit_centerline_ransac_icp(
-                        hoses[0]["axis_points"],
+                        target_hose["axis_points"],
                         model_centerline,
                     )
                     fit_ms = (time.perf_counter() - t_fit) * 1000.0
                     if fit_res is not None:
-                        T_m2c = fit_res["T_model_to_cam"]
-                        fit_res["fitted_box_centers"] = (
-                            model_box_centers @ T_m2c[:3, :3].T + T_m2c[:3, 3]
-                        ).astype(np.float32)
                         fitted = fit_res
                         print(
-                            f"RANSAC+ICP fitted {args.hose_model.name} to closest hose in {fit_ms:.1f} ms "
-                            f"(inliers={100.0 * fit_res['inlier_ratio']:.1f}%, rmse={fit_res['rmse_m'] * 1000.0:.2f} mm)."
+                            f"RANSAC+ICP fitted {args.hose_model.name} to center-most hose "
+                            f"(id={target_hose['id']}, img_center_dist={target_hose['dist_to_img_center_px']:.1f} px) "
+                            f"in {fit_ms:.1f} ms (inliers={100.0 * fit_res['inlier_ratio']:.1f}%, "
+                            f"rmse={fit_res['rmse_m'] * 1000.0:.2f} mm)."
                         )
                 state["fitted"] = fitted
 
@@ -783,6 +801,18 @@ def parse_args():
     parser = argparse.ArgumentParser(
         description="Segment cylindrical hoses from Fast-FoundationStereo depth and estimate 3D poses."
     )
+    parser.add_argument(
+        "--depth",
+        choices=("nvidia", "intel"),
+        default="nvidia",
+        help="Depth source: 'nvidia' (Fast-FoundationStereo) or 'intel' (RealSense native depth).",
+    )
+    parser.add_argument(
+        "--ffs-model",
+        type=Path,
+        default=None,
+        help="Optional Fast-FoundationStereo ONNX path.",
+    )
     parser.add_argument("--width", type=int, default=848, help="RealSense stream width.")
     parser.add_argument("--height", type=int, default=480, help="RealSense stream height.")
     parser.add_argument("--fps", type=int, default=15, help="RealSense stream framerate.")
@@ -796,7 +826,7 @@ def parse_args():
         "--hose-model",
         type=Path,
         default=DEFAULT_HOSE_MODEL,
-        help="Path to the OpenPLX hose collision model (default: assets/hoses/part_c.openplx).",
+        help="Path to the tubular hose mesh (.stl, .obj, .3mf; default: assets/hoses/part_c_new.stl).",
     )
     parser.add_argument("--hose-diameter", type=float, default=0.015, help="Known hose diameter (m).")
     parser.add_argument("--z-min", type=float, default=0.15, help="Min valid depth (m).")
@@ -816,7 +846,7 @@ def parse_args():
     parser.add_argument(
         "--min-centerline-px",
         type=int,
-        default=25,
+        default=45,
         help="Minimum thinned centerline length in pixels.",
     )
     parser.add_argument(

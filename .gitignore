@@ -30,7 +30,8 @@ runs_local/
 *.mp4
 swipat/
 mcp/
-
+*.pub
+ssh_key
 # External dependencies cloned at runtime
 ext/*
 assets/robotiq_hande_thin
