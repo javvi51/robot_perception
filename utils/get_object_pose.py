@@ -209,11 +209,13 @@ def parse_args():
         help="YAML containing the camera-to-TCP transform.")
     parser.add_argument("--pose-output", type=Path, default=DEFAULT_POSE_OUTPUT,
         help="YAML path for recorded object poses.")
+    parser.add_argument("--serial", type=str, default="233522074894",
+        help="Intel RealSense camera serial number.")
     parser.add_argument("--record-pose", action="store_true",
         help="Record object poses from one frame and exit.")
     return parser.parse_args()
 
-def main(scene_mode, fastsam_model, record_pose, extrinsics_path, pose_output):
+def main(scene_mode, fastsam_model, record_pose, extrinsics_path, pose_output, serial="233522074894"):
     model = FastSAM(fastsam_model)
     device = "cuda:0" if torch.cuda.is_available() else "cpu"
     print(f"FastSAM device: {device}")
@@ -230,6 +232,8 @@ def main(scene_mode, fastsam_model, record_pose, extrinsics_path, pose_output):
     # 2. Pipeline Configuration
     pipeline = rs.pipeline()
     config = rs.config()
+    if serial:
+        config.enable_device(serial)
     config.enable_stream(rs.stream.depth, 1280, 720, rs.format.z16, 15)
     config.enable_stream(rs.stream.color, 1280, 720, rs.format.bgr8, 15)
 
@@ -325,4 +329,5 @@ if __name__ == "__main__":
         args.record_pose,
         args.extrinsics,
         args.pose_output,
+        serial=args.serial,
     )

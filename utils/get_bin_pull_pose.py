@@ -250,6 +250,12 @@ def parse_args():
         help="YAML path for recorded bin-pulling latch pose.",
     )
     parser.add_argument(
+        "--serial",
+        type=str,
+        default="233522074894",
+        help="Intel RealSense camera serial number.",
+    )
+    parser.add_argument(
         "--record-pose",
         action="store_true",
         help="Record the detected bin-pulling latch pose from one frame and exit.",
@@ -259,7 +265,7 @@ def parse_args():
     return args
 
 
-def main(part, record_pose=False, extrinsics_path=DEFAULT_EXTRINSICS, pose_output=DEFAULT_POSE_OUTPUT):
+def main(part, record_pose=False, extrinsics_path=DEFAULT_EXTRINSICS, pose_output=DEFAULT_POSE_OUTPUT, serial="233522074894"):
     pose_output = Path(pose_output).expanduser().resolve()
     camera_to_tcp = load_camera_to_tcp(Path(extrinsics_path).expanduser().resolve())
 
@@ -273,6 +279,8 @@ def main(part, record_pose=False, extrinsics_path=DEFAULT_EXTRINSICS, pose_outpu
     # 2. Pipeline Configuration
     pipeline = rs.pipeline()
     config = rs.config()
+    if serial:
+        config.enable_device(serial)
     config.enable_stream(rs.stream.depth, 1280, 720, rs.format.z16, 15)
     config.enable_stream(rs.stream.color, 1280, 720, rs.format.bgr8, 15)
 
@@ -331,4 +339,5 @@ if __name__ == "__main__":
         record_pose=cli_args.record_pose,
         extrinsics_path=cli_args.extrinsics,
         pose_output=cli_args.pose_output,
+        serial=cli_args.serial,
     )

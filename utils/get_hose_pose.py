@@ -67,6 +67,7 @@ def capture_realsense_frame(
     emitter: bool,
     ffs_model=None,
     warmup_frames: int = 30,
+    serial: str | None = "233522074894",
 ):
     """Capture aligned color (BGR) and metric depth (m) frames from RealSense.
 
@@ -75,6 +76,8 @@ def capture_realsense_frame(
     - ``nvidia``: computes Fast-FoundationStereo depth from stereo IR and aligns to color.
     """
     pipeline, config = rs.pipeline(), rs.config()
+    if serial:
+        config.enable_device(serial)
     config.enable_stream(rs.stream.color, width, height, rs.format.bgr8, fps)
 
     if depth_source == "intel":
@@ -751,6 +754,7 @@ def run(args):
         fps=args.fps,
         emitter=args.emitter,
         ffs_model=ffs_model,
+        serial=args.serial,
     )
     print(f"Captured ({args.depth}) in {(time.perf_counter() - t0) * 1000.0:.0f} ms")
 
@@ -979,6 +983,12 @@ def run(args):
 def parse_args():
     parser = argparse.ArgumentParser(
         description="Segment cylindrical hoses from depth, generate parallel-gripper grasps, and display in viser."
+    )
+    parser.add_argument(
+        "--serial",
+        type=str,
+        default="233522074894",
+        help="Intel RealSense camera serial number.",
     )
     parser.add_argument(
         "--scene-mode",

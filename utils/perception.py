@@ -47,7 +47,14 @@ from realsense_demo import (
     transform_poses,
     visualize_frame_and_grasps,
 )
-from utils.get_hose_pose import estimate_hose_pose_3d, segment_hoses_from_depth
+from utils.get_hose_pose import (
+    estimate_hose_pose_3d,
+    fill_depth_holes,
+    filter_hose_candidates,
+    generate_hose_grasps,
+    run_sequential_hose_collision_check,
+    segment_hoses_from_depth,
+)
 from utils.scene_filters import (
     FastFoundationStereo,
     align_depth_to_color,
@@ -449,8 +456,11 @@ class PerceptionService:
         pipeline = rs.pipeline()
         profile = None
         last_exc = None
+        serial = getattr(self.args, "serial", "233522074894")
         for fps in (30, 15):
             config = rs.config()
+            if serial:
+                config.enable_device(serial)
             config.enable_stream(rs.stream.color, 1280, 720, rs.format.bgr8, fps)
             if depth_source == "intel":
                 config.enable_stream(rs.stream.depth, 1280, 720, rs.format.z16, fps)
@@ -980,52 +990,99 @@ class PerceptionService:
         )
 
     def hose_picking(self, part=None):
-        """Run the hose-picking pipeline (scene_mode='bin') and return hose grasp poses in the TCP frame."""
+        """Run the hose-picking pipeline (scene_mode='bin') with sequential GraspGenX collision checking."""
         t0 = time.perf_counter()
         self.load_models()
 
-        # 1. Capture stereo IR frame and predict Fast-FoundationStereo depth
-        self._set_state("hose-picking: fastfoundation-stereo", f"Capturing stereo IR (part={part or 'any'})...")
+        # 1. Capture color + metric depth (fill sparse IR->color splatting holes for nvidia depth)
+        self._set_state("hose-picking: capture", f"Capturing frame (part={part or 'any'})...")
         t_capture = time.perf_counter()
         color_image, depth_image, intrinsics, depth_scale = self.capture_stereo_frame()
+        hose_depth = fill_depth_holes(depth_image, ksize=5)
         capture_ffs_ms = (time.perf_counter() - t_capture) * 1000.0
 
         # 2. Filter scene in bin mode (matching requested part if provided)
         self._set_state("hose-picking: bin-filter", f"Detecting bin AprilTag (part={part or 'any'})...")
         t_seg = time.perf_counter()
-        _, _, keep_mask, scene_geometry = filter_scene_frame(
-            color_image, depth_image, intrinsics, depth_scale, scene_mode="bin", part_name=part
+        _, filtered_depth, keep_mask, scene_geometry = filter_scene_frame(
+            color_image, hose_depth, intrinsics, depth_scale, scene_mode="bin", part_name=part
         )
         if not isinstance(scene_geometry, dict) or not {"vertices_camera", "z_axis_camera"}.issubset(scene_geometry):
             target_desc = f" for part '{part}'" if part else ""
             raise RuntimeError(f"Requested bin AprilTag{target_desc} was not detected in the frame.")
+        camera_to_planner = camera_to_planner_transform("bin", scene_geometry)
 
-        # 3. Discard the bin rim from the ROI and segment cylindrical hoses inside the bin
+        # 3. Exclude bin rim, segment hoses, generate parallel-gripper grasps, and filter candidates
         self._set_state("hose-picking: hose-segmentation", "Segmenting hoses from depth...")
+        rim_inset_m = float(getattr(self.args, "rim_inset", 0.02))
         hose_keep_mask = keep_mask & inset_bin_roi_mask(
-            keep_mask.shape, intrinsics, scene_geometry, rim_inset_m=0.02
+            keep_mask.shape, intrinsics, scene_geometry, rim_inset_m=rim_inset_m
         )
-        hose_diameter_m = float(getattr(self.args, "hose_diameter", 0.025))
+        hose_diameter_m = float(getattr(self.args, "hose_diameter", 0.015))
         depth_jump_thresh = float(getattr(self.args, "depth_jump_thresh", 0.006))
         min_ridge_curvature_factor = float(getattr(self.args, "min_ridge_curvature_factor", 0.22))
+        min_centerline_px = int(getattr(self.args, "min_centerline_px", 45))
+        num_grasp_angles = int(getattr(self.args, "num_grasp_angles", 9))
+        max_grasp_roll_deg = float(getattr(self.args, "max_grasp_roll_deg", 75.0))
+        bin_wall_margin_m = float(getattr(self.args, "bin_wall_margin", 0.02))
+        min_hose_length_m = float(getattr(self.args, "min_hose_length", 0.04))
+
         instances, _ = segment_hoses_from_depth(
-            depth_image,
+            hose_depth,
             intrinsics,
             hose_diameter_m=hose_diameter_m,
             depth_jump_thresh=depth_jump_thresh,
             min_ridge_curvature_factor=min_ridge_curvature_factor,
+            min_centerline_px=min_centerline_px,
             valid_mask=hose_keep_mask,
         )
 
         hose_poses = []
         for inst in instances:
-            pose_info = estimate_hose_pose_3d(depth_image, inst, intrinsics)
+            pose_info = estimate_hose_pose_3d(
+                hose_depth, inst, intrinsics, hose_diameter_m=hose_diameter_m
+            )
             if pose_info is not None:
+                pose_info["mask"] = inst["mask"]
+                pose_info["grasps"] = generate_hose_grasps(
+                    pose_info,
+                    num_angles=num_grasp_angles,
+                    max_roll_deg=max_grasp_roll_deg,
+                )
                 hose_poses.append(pose_info)
 
-        # Order hoses by height / distance to camera (closest to camera is object0)
+        hose_poses = filter_hose_candidates(
+            hose_poses,
+            bin_geometry=scene_geometry,
+            bin_wall_margin_m=bin_wall_margin_m,
+            min_hose_length_m=min_hose_length_m,
+        )
+        # Order hoses by height / distance to camera (closest to camera first)
         hose_poses.sort(key=lambda item: float(item["pose_camera"][2, 3]))
         hose_seg_ms = (time.perf_counter() - t_seg) * 1000.0
+
+        # 4. Run GraspGenX collision check sequentially per hose center (most vertical first, stop at first valid)
+        self._set_state("hose-picking: collision-check", "Checking hose grasps for collisions...")
+        t_coll = time.perf_counter()
+        bin_collision_points = (
+            sample_bin_collision_points(scene_geometry, camera_to_planner, self.args.num_bin_points)
+            if "faces" in scene_geometry
+            else None
+        )
+        gripper = self.grasp_sampler.get_gripper_info()
+        selected_rank, _ = run_sequential_hose_collision_check(
+            hose_poses,
+            scene_depth=filtered_depth,
+            intrinsics=intrinsics,
+            camera_to_planner=camera_to_planner,
+            gripper=gripper,
+            bin_collision_points=bin_collision_points,
+            collision_threshold=self.args.collision_threshold,
+            num_collision_samples=self.args.num_collision_samples,
+            max_scene_points=self.args.max_scene_points,
+            max_approach_angle_deg=self.args.max_approach_angle_deg,
+        )
+        coll_ms = (time.perf_counter() - t_coll) * 1000.0
         total_ms = (time.perf_counter() - t0) * 1000.0
 
         bin_center_pose, bin_center_xyzrxryrz = compute_bin_center_pose_tcp(
@@ -1034,45 +1091,47 @@ class PerceptionService:
 
         ranked_grasps = []
         ranked_xyzrxryrz = []
-        for pose_info in hose_poses:
-            pose_tcp = self.camera_to_tcp @ pose_info["pose_camera"]
-            ranked_grasps.append(pose_tcp.tolist())
-            ranked_xyzrxryrz.append(matrix_to_xyzrxryrz(pose_tcp))
+        if selected_rank is not None:
+            valid_grasps_cam = hose_poses[selected_rank]["valid_grasps"]
+            tcp_grasps = transform_poses(valid_grasps_cam, self.camera_to_tcp)
+            ranked_grasps = tcp_grasps.tolist()
+            ranked_xyzrxryrz = [matrix_to_xyzrxryrz(pose) for pose in tcp_grasps]
 
         best_grasp_pose = ranked_grasps[0] if ranked_grasps else None
         best_grasp_xyzrxryrz = ranked_xyzrxryrz[0] if ranked_xyzrxryrz else None
 
         if self.vis is not None:
-            camera_to_planner = camera_to_planner_transform("bin", scene_geometry)
-            gripper = self.grasp_sampler.get_gripper_info() if self.grasp_sampler is not None else None
-            num_hoses = len(ranked_grasps)
+            num_hoses = len(hose_poses)
+            num_valid = len(ranked_grasps)
 
             def _vis_hose_picking():
                 self.vis.scene.reset()
-                valid_scene_mask = np.isfinite(depth_image) & (depth_image > 0)
-                scene_pc = depth_mask_to_point_cloud(depth_image, valid_scene_mask, intrinsics, depth_scale)
+                valid_scene_mask = np.isfinite(hose_depth) & (hose_depth > 0)
+                scene_pc = depth_mask_to_point_cloud(hose_depth, valid_scene_mask, intrinsics, depth_scale)
                 scene_rgb = np.asarray(color_image)[valid_scene_mask][:, ::-1]
                 visualize_pointcloud(
                     self.vis, "scene/unfiltered", scene_pc, scene_rgb, transform=camera_to_planner, size=0.0025
                 )
-                if isinstance(scene_geometry, dict) and "faces" in scene_geometry:
-                    bin_pts = sample_bin_collision_points(scene_geometry, camera_to_planner, self.args.num_bin_points)
-                    visualize_pointcloud(self.vis, "scene/synthetic_bin_points", np.asarray(bin_pts), [40, 170, 255], size=0.0015)
+                if bin_collision_points is not None and len(bin_collision_points) > 0:
+                    visualize_pointcloud(
+                        self.vis, "scene/synthetic_bin_points", np.asarray(bin_collision_points), [40, 170, 255], size=0.0015
+                    )
 
-                tool_tcp = getattr(gripper, "tool_tcp_transform", None) if gripper is not None else None
+                tool_tcp = getattr(gripper, "tool_tcp_transform", None)
                 tcp_to_base = np.eye(4) if tool_tcp is None else np.linalg.inv(np.asarray(tool_tcp, dtype=np.float64))
-                for idx, pose_info in enumerate(hose_poses):
-                    grasp_base_planner = camera_to_planner @ pose_info["pose_camera"] @ tcp_to_base
-                    if gripper is not None:
+                for rank, pose_info in enumerate(hose_poses):
+                    for g_idx, g_pose in enumerate(pose_info.get("valid_grasps", [])):
+                        grasp_base_planner = camera_to_planner @ g_pose @ tcp_to_base
+                        is_best = (rank == selected_rank and g_idx == 0)
                         visualize_x_grasp(
                             self.vis,
-                            f"hoses/grasp_{idx:03d}",
+                            f"hoses/{rank}/valid_{g_idx:03d}",
                             grasp_base_planner,
-                            color=[0, 100, 255] if idx == 0 else [0, 220, 120],
+                            color=[0, 100, 255] if is_best else [0, 220, 120],
                             gripper_info=gripper,
-                            linewidth=4.0 if idx == 0 else 1.5,
+                            linewidth=4.0 if is_best else 1.5,
                         )
-                        if idx == 0 and getattr(gripper, "collision_mesh", None) is not None:
+                        if is_best and getattr(gripper, "collision_mesh", None) is not None:
                             visualize_mesh(
                                 self.vis,
                                 "hoses/selected_grasp_mesh",
@@ -1080,24 +1139,37 @@ class PerceptionService:
                                 color=[0, 100, 255],
                                 transform=grasp_base_planner,
                             )
+                    for r_idx, g_pose in enumerate(pose_info.get("rejected_grasps", [])):
+                        grasp_base_planner = camera_to_planner @ g_pose @ tcp_to_base
+                        visualize_x_grasp(
+                            self.vis,
+                            f"hoses/{rank}/rejected_{r_idx:03d}",
+                            grasp_base_planner,
+                            color=[255, 0, 0],
+                            gripper_info=gripper,
+                            linewidth=1.5,
+                        )
 
-                hose_masks = [inst["mask"] for inst in instances if isinstance(inst, dict) and "mask" in inst]
+                hose_masks = [h["mask"] for h in hose_poses if "mask" in h]
                 seg_rgb = render_segmentation_overlay(
                     color_image,
                     object_masks=hose_masks,
-                    selected_idx=0 if hose_masks else None,
+                    selected_idx=selected_rank,
                     scene_geometry=scene_geometry,
                     intrinsics=intrinsics,
-                    title=f"hose-picking: {num_hoses} hose(s)",
+                    title=f"hose-picking: {num_hoses} hose(s), {num_valid} valid grasp(s)",
                 )
                 self._update_seg_image(seg_rgb)
 
             self._submit_vis(_vis_hose_picking)
 
-        self._set_state("idle", f"hose-picking done: {len(ranked_grasps)} hose(s) ({total_ms:.0f} ms)")
+        self._set_state(
+            "idle",
+            f"hose-picking done: {len(hose_poses)} hose(s), {len(ranked_grasps)} valid grasp(s) ({total_ms:.0f} ms)",
+        )
         print(
             f"[Timing] hose-picking [ms] — capture: {capture_ffs_ms:.1f} | bin_filter+hose_seg: {hose_seg_ms:.1f} | "
-            f"total: {total_ms:.1f}",
+            f"collision: {coll_ms:.1f} | total: {total_ms:.1f}",
             flush=True,
         )
 
@@ -1111,7 +1183,9 @@ class PerceptionService:
             "bin_name": scene_geometry.get("bin_name"),
             "bin_center_pose": bin_center_pose.tolist(),
             "bin_center_xyzrxryrz": bin_center_xyzrxryrz,
-            "num_segmented_hoses": len(ranked_grasps),
+            "num_segmented_hoses": len(hose_poses),
+            "selected_hose_index": selected_rank,
+            "num_grasps": len(ranked_grasps),
             "best_grasp_pose": best_grasp_pose,
             "best_grasp_xyzrxryrz": best_grasp_xyzrxryrz,
             "grasps": ranked_grasps,
@@ -1119,6 +1193,7 @@ class PerceptionService:
             "timing_ms": {
                 "capture_and_ffs": round(capture_ffs_ms, 2),
                 "bin_filter_and_hose_seg": round(hose_seg_ms, 2),
+                "collision_check": round(coll_ms, 2),
                 "total": round(total_ms, 2),
             },
         }
@@ -1189,14 +1264,21 @@ def parse_args():
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="ZMQ bind port.")
 
     # Model Paths & Configuration
+    parser.add_argument("--serial", type=str, default="233522074894", help="Intel RealSense camera serial number.")
     parser.add_argument("--fastsam-model", default=FASTSAM_DEFAULT_MODEL, help="FastSAM checkpoint path.")
     parser.add_argument("--depth", choices=("nvidia", "intel"), default="nvidia", help="Depth source: 'nvidia' (Fast-FoundationStereo) or 'intel' (RealSense native depth).")
     parser.add_argument("--ffs-model", type=Path, default=None, help="Optional local ONNX path for Fast-FoundationStereo.")
     parser.add_argument("--extrinsics", type=Path, default=DEFAULT_EXTRINSICS, help="YAML containing the camera-to-TCP transform.")
     parser.add_argument("--emitter", action=argparse.BooleanOptionalAction, default=True, help="Enable RealSense IR emitter.")
-    parser.add_argument("--hose-diameter", type=float, default=0.025, help="Known hose diameter (m) for hose-picking.")
+    parser.add_argument("--hose-diameter", type=float, default=0.015, help="Known hose diameter (m) for hose-picking.")
     parser.add_argument("--depth-jump-thresh", type=float, default=0.006, help="Sobel depth gradient threshold (m/px) for hose-picking.")
     parser.add_argument("--min-ridge-curvature-factor", type=float, default=0.22, help="Min mean curvature factor for hose-picking.")
+    parser.add_argument("--min-centerline-px", type=int, default=45, help="Minimum thinned centerline length (px) for hose-picking.")
+    parser.add_argument("--rim-inset", type=float, default=0.02, help="Inward inset (m) from the bin rim for hose-picking.")
+    parser.add_argument("--bin-wall-margin", type=float, default=0.02, help="3D margin (m) around synthetic bin walls/floor to discard hose candidates.")
+    parser.add_argument("--min-hose-length", type=float, default=0.04, help="Minimum 3D OBB longest extent (m) for a valid hose segment.")
+    parser.add_argument("--num-grasp-angles", type=int, default=9, help="Number of rotated parallel-gripper grasp angles per hose center.")
+    parser.add_argument("--max-grasp-roll-deg", type=float, default=75.0, help="Max roll angle (deg) around each hose centerline.")
     parser.add_argument("--gripper-name", default="robotiq_hande_ext", help="Gripper asset name.")
     parser.add_argument("--checkpoints", type=Path, default=None, help="GraspGenX checkpoint root directory.")
     parser.add_argument("--gen-pth", default=None, help="Generator checkpoint filename.")

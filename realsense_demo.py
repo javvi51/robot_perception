@@ -62,6 +62,7 @@ def parse_args():
     parser = argparse.ArgumentParser(description="Run FastSAM and GraspGenX once on a RealSense frame.")
     
     # 1. Core Model & Scene Configuration
+    parser.add_argument("--serial", type=str, default="233522074894", help="Intel RealSense camera serial number.")
     parser.add_argument("--scene-mode", choices=SCENE_MODES, default="bin", help="Scene filter before segmentation.")
     parser.add_argument("--part", default=None, help="Optional part name in bins.yaml to select the matching bin AprilTag.")
     parser.add_argument("--fastsam-model", default=FASTSAM_DEFAULT_MODEL, help="FastSAM model name or path.")
@@ -706,6 +707,8 @@ def main(args=None):
     # 3. Configure RealSense pipeline and capture metric depth (m)
     t0 = time.perf_counter()
     pipeline, config = rs.pipeline(), rs.config()
+    if getattr(args, "serial", None):
+        config.enable_device(args.serial)
     config.enable_stream(rs.stream.color, 1280, 720, rs.format.bgr8, 15)
     depth_scale = 1.0
 
