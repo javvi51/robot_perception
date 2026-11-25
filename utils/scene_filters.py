@@ -377,14 +377,58 @@ def detect_bin_latch_pose(color_image, intrinsics, part_name=None):
 
 # region  FastSAM
 
-def segment_valid_objects(model, color_image, valid_mask, device, min_seed_overlap=0.2, imgsz=1024, conf=0.7, iou=0.9):
-    """Return merged masks and their highest FastSAM proposal confidences."""
+def apply_clahe_bgr(color_image, clip_limit=2.5, tile_grid_size=(8, 8)):
+    """Enhance local contrast on the luminance (L) channel in LAB space for a BGR uint8 image."""
+    bgr = np.asarray(color_image)
+    if bgr.ndim != 3 or bgr.shape[2] != 3:
+        return bgr
+    if bgr.dtype != np.uint8:
+        bgr = np.clip(bgr, 0, 255).astype(np.uint8)
+    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
+    l_chan, a_chan, b_chan = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=float(clip_limit), tileGridSize=tuple(tile_grid_size))
+    l_eq = clahe.apply(l_chan)
+    return cv2.cvtColor(cv2.merge((l_eq, a_chan, b_chan)), cv2.COLOR_LAB2BGR)
+
+
+def segment_valid_objects(
+    model,
+    color_image,
+    valid_mask,
+    device,
+    min_seed_overlap=0.2,
+    imgsz=1024,
+    conf=0.7,
+    iou=0.9,
+    use_clahe=False,
+    clahe_clip_limit=2.5,
+    clahe_tile_grid_size=(8, 8),
+    roi_pad=3
+):
+    """Run FastSAM on the cropped valid_mask ROI and return merged full-resolution masks and confidences."""
+    valid_mask = np.asarray(valid_mask, dtype=bool)
     height, width = valid_mask.shape
     sel_masks, sel_confs = [], []
     if not np.any(valid_mask):
         return sel_masks, sel_confs
 
-    results = model(color_image, device=device, retina_masks=True, imgsz=imgsz,
+    # Crop tightly to the valid ROI bounding box (+ small padding) for higher effective resolution & speed
+    rows, cols = np.nonzero(valid_mask)
+    y0 = max(0, int(rows.min()) - int(roi_pad))
+    y1 = min(height, int(rows.max()) + 1 + int(roi_pad))
+    x0 = max(0, int(cols.min()) - int(roi_pad))
+    x1 = min(width, int(cols.max()) + 1 + int(roi_pad))
+    crop_h, crop_w = y1 - y0, x1 - x0
+
+    roi_color = np.asarray(color_image)[y0:y1, x0:x1]
+    roi_valid = valid_mask[y0:y1, x0:x1]
+
+    sam_input = (
+        apply_clahe_bgr(roi_color, clip_limit=clahe_clip_limit, tile_grid_size=clahe_tile_grid_size)
+        if use_clahe
+        else roi_color
+    )
+    results = model(sam_input, device=device, retina_masks=True, imgsz=imgsz,
         conf=conf, iou=iou, verbose=False)
     
     if not results or results[0].masks is None:
@@ -394,10 +438,10 @@ def segment_valid_objects(model, color_image, valid_mask, device, min_seed_overl
     proposal_confs = results[0].boxes.conf.detach().cpu().numpy()
 
     for proposal, confidence in zip(proposal_masks, proposal_confs):
-        if proposal.shape != (height, width):
+        if proposal.shape != (crop_h, crop_w):
             proposal = cv2.resize(
                 proposal.astype(np.uint8),
-                (width, height),
+                (crop_w, crop_h),
                 interpolation=cv2.INTER_NEAREST,
             ).astype(bool)
         else:
@@ -406,11 +450,13 @@ def segment_valid_objects(model, color_image, valid_mask, device, min_seed_overl
         proposal_area = np.count_nonzero(proposal)
         if proposal_area == 0:
             continue
-        overlap = np.count_nonzero(proposal & valid_mask)
+        overlap = np.count_nonzero(proposal & roi_valid)
         if overlap / proposal_area >= min_seed_overlap:
-            sel_masks.append(proposal)
+            full_mask = np.zeros((height, width), dtype=bool)
+            full_mask[y0:y1, x0:x1] = proposal
+            sel_masks.append(full_mask)
             sel_confs.append(float(confidence))
-
+    #return sel_masks, sel_confs
     return cluster_object_masks(sel_masks,sel_confs, iou_threshold=0.5,
         containment_threshold=0.85, max_area_ratio=2.0)
 
@@ -488,8 +534,9 @@ def filter_bin_background_objects(
     max_floor_z_m=0.015,
     max_floor_thickness_m=0.015,
     min_floor_mask_coverage=0.20,
+    rim_margin_m=0.03,
 ):
-    """Discard segmented objects that belong to the bin floor/background rather than a graspable part."""
+    """Discard segmented objects that belong to the bin floor/rim/background rather than a graspable part."""
     if not object_pcs or not isinstance(scene_geometry, dict) or "vertices_camera" not in scene_geometry:
         return object_pcs, object_scores, object_masks
 
@@ -500,6 +547,12 @@ def filter_bin_background_objects(
     bin_pts_planner = (vertices @ camera_to_planner[:3, :3].T) + camera_to_planner[:3, 3]
     floor_idx = slice(4, 8) if len(bin_pts_planner) >= 8 else slice(0, 4)
     floor_pts = bin_pts_planner[floor_idx]
+    floor_z = float(floor_pts[:, 2].mean())
+    if scene_geometry.get("tag_pose_camera") is not None:
+        tag_pos_cam = np.asarray(scene_geometry["tag_pose_camera"], dtype=np.float64)[:3, 3]
+        rim_z = float((camera_to_planner[:3, :3] @ tag_pos_cam + camera_to_planner[:3, 3])[2])
+    else:
+        rim_z = float(bin_pts_planner[:4, 2].mean())
     x_vec = floor_pts[1, :2] - floor_pts[0, :2]
     y_vec = floor_pts[3, :2] - floor_pts[0, :2]
     bin_length = float(np.linalg.norm(x_vec))
@@ -525,21 +578,27 @@ def filter_bin_background_objects(
         obj_wid = float(np.percentile(proj_y, 98.0) - np.percentile(proj_y, 2.0))
 
         if (
-            bin_length > 1e-6
-            and bin_width > 1e-6
-            and obj_len >= max_bin_extent_ratio * bin_length
-            and obj_wid >= max_bin_extent_ratio * bin_width
+            (bin_length > 1e-6 and obj_len >= max_bin_extent_ratio * bin_length)
+            or (bin_width > 1e-6 and obj_wid >= max_bin_extent_ratio * bin_width)
         ):
             print(
                 f"Discarding segmented object {idx}: 3D extent "
-                f"({obj_len:.3f}m x {obj_wid:.3f}m) matches bin floor size "
+                f"({obj_len:.3f}m x {obj_wid:.3f}m) matches bin wall/floor dimension "
                 f"({bin_length:.3f}m x {bin_width:.3f}m)."
             )
             continue
 
-        # Discard flat patches lying on the bin floor plane (z ≈ 0 in planner frame)
+        # Discard rim-associated artifacts within rim_margin_m below (or above) the AprilTag Z
         z_vals = obj_pts[:, 2]
         z_median = float(np.median(z_vals))
+        if rim_margin_m is not None and rim_z > floor_z and z_median >= (rim_z - float(rim_margin_m)):
+            print(
+                f"Discarding segmented object {idx}: rim artifact "
+                f"(median_z={z_median:.3f}m >= tag_z - {rim_margin_m:.3f}m = {rim_z - float(rim_margin_m):.3f}m)."
+            )
+            continue
+
+        # Discard flat patches lying on the bin floor plane (z ≈ 0 in planner frame)
         z_spread = float(np.percentile(z_vals, 90.0) - np.percentile(z_vals, 10.0))
         is_flat_on_floor = z_median <= max_floor_z_m and z_spread <= max_floor_thickness_m
         is_large_patch = (

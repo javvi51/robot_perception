@@ -39,17 +39,19 @@ BOTTOM_CROP_FRACTION = 0.20
 RANSAC_DISTANCE_THRESHOLD_M = 0.005
 FASTSAM_DEFAULT_MODEL = "FastSAM.pt"
 FASTSAM_IMAGE_SIZE = 1024
-FASTSAM_CONFIDENCE = 0.7
+FASTSAM_CONFIDENCE = 0.5
 FASTSAM_IOU = 0.9
 FASTSAM_MIN_SEED_OVERLAP = 0.20
 DEFAULT_NUM_GRASPS = 300
-DEFAULT_GRASP_THRESHOLD = 0.3
+DEFAULT_GRASP_THRESHOLD = 0.2
 MIN_OBJECT_POINTS = 100
 DEFAULT_COLLISION_THRESHOLD_M = 0.004
 DEFAULT_NUM_COLLISION_SAMPLES = 2000
 DEFAULT_MAX_SCENE_POINTS = 8192
 DEFAULT_NUM_BIN_POINTS = 12000
-DEFAULT_MIN_GRASP_OBJECT_POINTS = 5
+DEFAULT_MIN_GRASP_OBJECT_POINTS = 100
+DEFAULT_GRASP_BLADE_MARGIN_M = 0.005
+DEFAULT_MAX_APPROACH_ANGLE_DEG = 45
 FLATTEN_HEIGHT=0.03
 
 def parse_args():
@@ -60,7 +62,7 @@ def parse_args():
     parser.add_argument("--scene-mode", choices=SCENE_MODES, default="bin", help="Scene filter before segmentation.")
     parser.add_argument("--part", default=None, help="Optional part name in bins.yaml to select the matching bin AprilTag.")
     parser.add_argument("--fastsam-model", default=FASTSAM_DEFAULT_MODEL, help="FastSAM model name or path.")
-    parser.add_argument("--depth", choices=("nvidia", "intel"), default="intel", help="Depth source: 'nvidia' (Fast-FoundationStereo) or 'intel' (RealSense native depth).")
+    parser.add_argument("--depth", choices=("nvidia", "intel"), default="nvidia", help="Depth source: 'nvidia' (Fast-FoundationStereo) or 'intel' (RealSense native depth).")
     parser.add_argument("--ffs-model", type=Path, default=None, help="Optional Fast-FoundationStereo ONNX path.")
     parser.add_argument("--emitter", action=argparse.BooleanOptionalAction, default=True, help="Enable RealSense IR emitter.")
     parser.add_argument("--gripper-name", default="robotiq_hande_ext", help="Gripper asset name.")
@@ -75,12 +77,24 @@ def parse_args():
     parser.add_argument("--num-grasps", type=int, default=DEFAULT_NUM_GRASPS)
     parser.add_argument("--topk-num-grasps", type=int, default=-1)
     parser.add_argument("--moe-num-yaws", type=int, default=18)
-    parser.add_argument("--moe-z-offsets-cm", default="-2,-1")
+    parser.add_argument("--moe-z-offsets-cm", default="-4,-3,-2,-1")
     parser.add_argument("--moe-outlier-threshold", type=float, default=0.014)
     parser.add_argument("--moe-obb-mode", choices=("advanced", "pca"), default="advanced")
     parser.add_argument("--moe-skip-obb-rule", choices=("auto", "never"), default="never")
-    parser.add_argument("--moe-obb-density", choices=("sparse", "dense", "dense-topandside"), default="dense")
-    parser.add_argument("--moe-obb-position-spacing-cm", type=float, default=1.2)
+    parser.add_argument("--moe-obb-density", choices=("sparse", "dense", "dense-topandside"), default="sparse")
+    parser.add_argument("--moe-obb-position-spacing-cm", type=float, default=2.2)
+    parser.add_argument(
+        "--max-approach-angle-deg",
+        type=float,
+        default=DEFAULT_MAX_APPROACH_ANGLE_DEG,
+        help="Max grasp approach tilt angle from vertical top-down in degrees (default: 60).",
+    )
+    parser.add_argument(
+        "--min-grasp-object-points",
+        type=int,
+        default=DEFAULT_MIN_GRASP_OBJECT_POINTS,
+        help="Min target-object points required strictly between the open gripper blades (default: 30).",
+    )
 
     # 3. Collision Filtering & Scene Point Limits
     parser.add_argument("--collision-threshold", type=float, default=DEFAULT_COLLISION_THRESHOLD_M, help="Min gripper-to-scene distance (m).")
@@ -187,10 +201,19 @@ def camera_to_planner_transform(scene_mode, scene_geometry):
     transform[:3, 3] = -transform[:3, :3] @ origin
     return transform
 
+def _object_bbox_size(point_cloud):
+    """Return robust 3D bounding-box diagonal (m) for sorting objects smallest-first."""
+    pts = np.asarray(point_cloud, dtype=np.float32).reshape(-1, 3)
+    if len(pts) == 0:
+        return float("inf")
+    extents = np.percentile(pts, 98.0, axis=0) - np.percentile(pts, 2.0, axis=0)
+    return float(np.linalg.norm(extents))
+
+
 def segment_frame_to_point_clouds(
     model, color_image, filtered_depth, keep_mask, intrinsics, depth_scale, device, min_points
 ):
-    """Run SAM and extract filtered 3D point clouds for valid objects, sorted by descending confidence."""
+    """Run SAM and extract filtered 3D point clouds for valid objects, sorted by ascending bounding-box size."""
     masks, confs = segment_valid_objects(
         model, color_image, keep_mask, device,
         min_seed_overlap=FASTSAM_MIN_SEED_OVERLAP,
@@ -206,7 +229,7 @@ def segment_frame_to_point_clouds(
             scores.append(float(conf))
             accepted.append(obj_mask)
 
-    order = np.argsort(np.nan_to_num(scores, nan=-np.inf))[::-1]
+    order = np.argsort([_object_bbox_size(pc) for pc in pcs])
     return [pcs[i] for i in order], [scores[i] for i in order], [accepted[i] for i in order]
 
 #endregion
@@ -256,16 +279,30 @@ def transform_obb(obb, transform):
     return {**obb, "center": transform[:3, :3] @ obb["center"] + transform[:3, 3], "R": transform[:3, :3] @ obb["R"]}
 
 
-def filter_grasps_containing_object(object_pc, grasp_poses, grasp_volume, min_points=DEFAULT_MIN_GRASP_OBJECT_POINTS):
-    """Return a boolean mask of grasps whose open fingertip grasp_volume contains at least min_points of object_pc."""
+def filter_grasps_containing_object(
+    object_pc,
+    grasp_poses,
+    grasp_volume,
+    min_points=DEFAULT_MIN_GRASP_OBJECT_POINTS,
+    blade_margin_m=DEFAULT_GRASP_BLADE_MARGIN_M,
+):
+    """Return a boolean mask of grasps whose inner open-finger core (inset from blades along X) contains at least min_points of object_pc."""
     n_grasps = len(grasp_poses)
     if n_grasps == 0:
         return np.zeros((0,), dtype=bool)
     if grasp_volume is None or len(object_pc) == 0 or min_points <= 0:
         return np.ones((n_grasps,), dtype=bool)
 
-    vmin = np.asarray(grasp_volume[0], dtype=np.float32).reshape(1, 1, 3)
-    vmax = np.asarray(grasp_volume[1], dtype=np.float32).reshape(1, 1, 3)
+    vmin = np.asarray(grasp_volume[0], dtype=np.float32).copy()
+    vmax = np.asarray(grasp_volume[1], dtype=np.float32).copy()
+    # Shrink X (closing axis) inward away from the finger blades so points grazing/penetrating blades don't count
+    x_span = float(vmax[0] - vmin[0])
+    inset = min(float(blade_margin_m), max(0.0, 0.25 * x_span))
+    vmin[0] += inset
+    vmax[0] -= inset
+    vmin = vmin.reshape(1, 1, 3)
+    vmax = vmax.reshape(1, 1, 3)
+
     pts = np.asarray(object_pc, dtype=np.float32)
     poses = np.asarray(grasp_poses, dtype=np.float32)
     required = min(int(min_points), len(pts))
@@ -283,12 +320,13 @@ def filter_grasps_containing_object(object_pc, grasp_poses, grasp_volume, min_po
     return keep
 
 
-def filter_grasps_from_above(grasp_poses, max_approach_z=0.0):
-    """Reject grasps approaching from below (in Z-up planner frame, top-down grasps have approach Z <= 0)."""
+def filter_grasps_from_above(grasp_poses, max_approach_angle_deg=DEFAULT_MAX_APPROACH_ANGLE_DEG):
+    """Keep grasps within max_approach_angle_deg of vertical top-down (in Z-up planner frame, approach Z <= -cos(angle))."""
     if len(grasp_poses) == 0:
         return np.zeros((0,), dtype=bool)
+    max_approach_z = -float(np.cos(np.deg2rad(float(max_approach_angle_deg))))
     approach_z = np.asarray(grasp_poses, dtype=np.float32)[:, 2, 2]
-    return approach_z <= float(max_approach_z)
+    return approach_z <= max_approach_z
 
 def create_grasp_sampler(args):
     """Load GraspGenX checkpoints, assets, and gripper configuration."""
@@ -299,17 +337,21 @@ def create_grasp_sampler(args):
     print(f"Loading gripper: {args.gripper_name}")
     return GraspGenXSampler(model_cfg, args.gripper_name, assets_dir=str(assets_dir), use_tensorrt=args.tensorrt, tensorrt_precision=args.tensorrt_precision)
 
-def run_grasp_estimation(object_point_clouds, object_masks, filtered_depth, intrinsics, depth_scale, camera_to_planner, grasp_sampler, args, bin_collision_points=None, object_scores=None, gripper_surface_points=None):
-    """Run GraspGenX starting from the highest-confidence FastSAM object, falling back to the
-    next object only if no collision-free grasp is found."""
+def prepare_grasp_batch(
+    object_point_clouds,
+    filtered_depth,
+    intrinsics,
+    depth_scale,
+    camera_to_planner,
+    grasp_sampler,
+    args,
+    bin_collision_points=None,
+    gripper_surface_points=None,
+):
+    """Batch-predict grasps for all objects, apply geometric pre-filters, and return reusable state."""
     if not object_point_clouds:
         print("No segmented objects had enough valid depth points.")
-        return []
-
-    if object_scores is not None:
-        order = np.argsort(np.nan_to_num(object_scores, nan=-np.inf))[::-1]
-    else:
-        order = range(len(object_point_clouds))
+        return None
 
     # 1. Prepare gripper collision surface and static scene/bin points once for all candidate objects
     gripper = grasp_sampler.get_gripper_info()
@@ -331,44 +373,93 @@ def run_grasp_estimation(object_point_clouds, object_masks, filtered_depth, intr
 
     camera_from_planner = np.linalg.inv(camera_to_planner)
 
-    empty_entry = (np.empty((0, 4, 4), dtype=np.float32), np.empty((0,), dtype=np.float32), [], None)
-    results = [empty_entry for _ in object_point_clouds]
+    # 2. Batch-predict grasps for every segmented object in one GPU call
+    object_pcs_planner = [transform_point_cloud(pc, camera_to_planner) for pc in object_point_clouds]
+    batch_predictions = run_planner_on_batch(
+        object_pcs_planner,
+        grasp_sampler, planner=args.planner, grasp_threshold=args.grasp_threshold,
+        num_grasps=args.num_grasps, topk_num_grasps=args.topk_num_grasps,
+        moe_num_yaws=args.moe_num_yaws, moe_z_offsets_cm=tuple(float(v) for v in args.moe_z_offsets_cm.split(",")),
+        moe_outlier_threshold=args.moe_outlier_threshold, moe_obb_mode=args.moe_obb_mode,
+        moe_skip_obb_rule=args.moe_skip_obb_rule, moe_obb_density=args.moe_obb_density,
+        moe_obb_position_spacing_cm=args.moe_obb_position_spacing_cm,
+    )
 
-    # 2. Try objects in descending FastSAM confidence order and stop at the first with valid grasps
-    for idx in order:
-        point_cloud = object_point_clouds[idx]
-        object_pc_planner = transform_point_cloud(point_cloud, camera_to_planner)
-        grasps, scores, tags, obb = run_planner_on_batch(
-            [object_pc_planner],
-            grasp_sampler, planner=args.planner, grasp_threshold=args.grasp_threshold,
-            num_grasps=args.num_grasps, topk_num_grasps=args.topk_num_grasps,
-            moe_num_yaws=args.moe_num_yaws, moe_z_offsets_cm=tuple(float(v) for v in args.moe_z_offsets_cm.split(",")),
-            moe_outlier_threshold=args.moe_outlier_threshold, moe_obb_mode=args.moe_obb_mode,
-            moe_skip_obb_rule=args.moe_skip_obb_rule, moe_obb_density=args.moe_obb_density,
-            moe_obb_position_spacing_cm=args.moe_obb_position_spacing_cm,
-        )[0]
-
-        # Run cheap geometric filters first so upward/floating grasps skip the expensive collision check
-        from_above = filter_grasps_from_above(grasps)
+    # 3. Run cheap geometric pre-filters on every object and rank by descending surviving grasp count
+    max_approach_angle = float(getattr(args, "max_approach_angle_deg", DEFAULT_MAX_APPROACH_ANGLE_DEG))
+    min_grasp_pts = int(getattr(args, "min_grasp_object_points", DEFAULT_MIN_GRASP_OBJECT_POINTS))
+    prefilters = []
+    prefilter_counts = []
+    for object_pc_planner, (grasps, _scores, _tags, _obb) in zip(object_pcs_planner, batch_predictions):
+        from_above = filter_grasps_from_above(grasps, max_approach_angle_deg=max_approach_angle)
         contains_object = filter_grasps_containing_object(
-            object_pc_planner, grasps, grasp_volume
+            object_pc_planner, grasps, grasp_volume, min_points=min_grasp_pts
         )
         prefilter = from_above & contains_object
-        dropped_below = int(np.count_nonzero(~from_above))
-        dropped_empty = int(np.count_nonzero(from_above & ~contains_object))
+        prefilters.append(prefilter)
+        prefilter_counts.append(int(np.count_nonzero(prefilter)))
+
+    order = np.argsort(-np.asarray(prefilter_counts, dtype=np.int64), kind="stable")
+
+    return {
+        "object_pcs_planner": object_pcs_planner,
+        "batch_predictions": batch_predictions,
+        "prefilters": prefilters,
+        "prefilter_counts": prefilter_counts,
+        "order": order,
+        "next_cursor": 0,
+        "collision_scene": collision_scene,
+        "gripper_surface_points": gripper_surface_points,
+        "tool_tcp": tool_tcp,
+        "camera_from_planner": camera_from_planner,
+    }
+
+
+def select_next_collision_free_object(batch_state, args):
+    """Run collision checks starting from batch_state['next_cursor'] and stop at the first object with valid grasps."""
+    object_pcs_planner = batch_state["object_pcs_planner"]
+    batch_predictions = batch_state["batch_predictions"]
+    prefilters = batch_state["prefilters"]
+    prefilter_counts = batch_state["prefilter_counts"]
+    order = batch_state["order"]
+    collision_scene = batch_state["collision_scene"]
+    gripper_surface_points = batch_state["gripper_surface_points"]
+    tool_tcp = batch_state["tool_tcp"]
+    camera_from_planner = batch_state["camera_from_planner"]
+
+    empty_entry = (np.empty((0, 4, 4), dtype=np.float32), np.empty((0,), dtype=np.float32), [], None)
+    results = [empty_entry for _ in object_pcs_planner]
+
+    cursor = int(batch_state.get("next_cursor", 0))
+    while cursor < len(order):
+        idx = int(order[cursor])
+        cursor += 1
+        if prefilter_counts[idx] == 0:
+            cursor = len(order)
+            break
+
+        object_pc_planner = object_pcs_planner[idx]
+        grasps, scores, tags, obb = batch_predictions[idx]
+        prefilter = prefilters[idx]
+
+        # Ensure dense target-object points are always present in the collision scene (avoiding downsampling blind spots)
+        obj_coll_pts = object_pc_planner
+        max_obj_coll = max(1, args.max_scene_points // 2)
+        if len(obj_coll_pts) > max_obj_coll:
+            obj_coll_pts = obj_coll_pts[np.random.choice(len(obj_coll_pts), max_obj_coll, replace=False)]
+        obj_collision_scene = np.concatenate((collision_scene, obj_coll_pts), axis=0)
 
         collision_free = np.zeros((len(grasps),), dtype=bool)
-        if np.any(prefilter):
-            collision_free[prefilter] = filter_colliding_grasps(
-                scene_pc=collision_scene,
-                grasp_poses=grasps[prefilter],
-                collision_threshold=args.collision_threshold,
-                gripper_surface_points=gripper_surface_points,
-            )
+        collision_free[prefilter] = filter_colliding_grasps(
+            scene_pc=obj_collision_scene,
+            grasp_poses=grasps[prefilter],
+            collision_threshold=args.collision_threshold,
+            gripper_surface_points=gripper_surface_points,
+        )
         valid_grasps = prefilter & collision_free
-        dropped_collision = int(np.count_nonzero(prefilter & ~collision_free))
+        collision_rejected = prefilter & ~collision_free
 
-        rejected_grasps, rejected_scores = grasps[~valid_grasps], scores[~valid_grasps]
+        rejected_grasps, rejected_scores = grasps[collision_rejected], scores[collision_rejected]
         grasps, scores = grasps[valid_grasps], scores[valid_grasps]
         tags = [t for t, keep in zip(tags, valid_grasps) if keep]
         camera_grasps = transform_poses(grasps @ tool_tcp, camera_from_planner)
@@ -385,6 +476,29 @@ def run_grasp_estimation(object_point_clouds, object_masks, filtered_depth, intr
         if len(grasps) > 0:
             break
 
+    batch_state["next_cursor"] = cursor
+    return results
+
+
+def run_grasp_estimation(object_point_clouds, object_masks, filtered_depth, intrinsics, depth_scale, camera_to_planner, grasp_sampler, args, bin_collision_points=None, object_scores=None, gripper_surface_points=None, out_batch_state=None):
+    """Batch-predict grasps for all objects, order objects by descending count of
+    geometrically prefiltered grasps, and collision-check one by one until a valid grasp is found."""
+    batch_state = prepare_grasp_batch(
+        object_point_clouds,
+        filtered_depth,
+        intrinsics,
+        depth_scale,
+        camera_to_planner,
+        grasp_sampler,
+        args,
+        bin_collision_points=bin_collision_points,
+        gripper_surface_points=gripper_surface_points,
+    )
+    if batch_state is None:
+        return []
+    results = select_next_collision_free_object(batch_state, args)
+    if isinstance(out_batch_state, dict):
+        out_batch_state["batch_state"] = batch_state
     return results
 
 #endregion

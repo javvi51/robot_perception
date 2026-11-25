@@ -358,10 +358,10 @@ def test_run_grasp_estimation_checks_collisions_against_filtered_scene_and_bin_p
         bin_collision_points=bin_points,
     )
 
-    # All valid filtered-depth pixels (including the target object), then the bin points.
+    # All valid filtered-depth pixels, bin points, plus guaranteed dense target-object points.
     np.testing.assert_allclose(
         collision_scenes[0],
-        [[0.0, 0.0, 1.0], [0.02, 0.0, 2.0], [0.0, 0.03, 3.0], [0.5, 0.5, 0.5], [0.6, 0.6, 0.6]],
+        [[0.0, 0.0, 1.0], [0.02, 0.0, 2.0], [0.0, 0.03, 3.0], [0.5, 0.5, 0.5], [0.6, 0.6, 0.6], [0.0, 0.0, 1.0]],
         atol=1e-6,
     )
     np.testing.assert_array_equal(results[0][0], grasp_poses[:1])
@@ -398,15 +398,15 @@ def test_synthetic_bin_points_are_used_by_collision_filter():
 
 
 def test_run_grasp_estimation_starts_with_highest_confidence_and_falls_back(monkeypatch):
-    grasp_poses = np.stack([np.diag([1.0, -1.0, -1.0, 1.0])])
-    grasp_scores = np.array([0.95])
-    planned_clouds = []
-    collision_calls = []
+    top_down = np.diag([1.0, -1.0, -1.0, 1.0]).astype(np.float32)
+    from_below = np.eye(4, dtype=np.float32)
+    planner_batch_sizes = []
+    collision_grasp_counts = []
     gripper = SimpleNamespace(collision_mesh=object())
     args = SimpleNamespace(
         planner="graspmoe",
         grasp_threshold=0.7,
-        num_grasps=1,
+        num_grasps=4,
         topk_num_grasps=-1,
         moe_num_yaws=36,
         moe_z_offsets_cm="-2,0",
@@ -420,16 +420,24 @@ def test_run_grasp_estimation_starts_with_highest_confidence_and_falls_back(monk
         collision_threshold=0.02,
     )
 
+    # Object 0: 1 top-down grasp (plus 2 from_below) -> 1 prefiltered grasp
+    # Object 1: 3 top-down grasps -> 3 prefiltered grasps (collision-checked FIRST)
+    # Object 2: 2 top-down grasps -> 2 prefiltered grasps (collision-checked SECOND)
     def fake_planner(clouds, *p_args, **p_kwargs):
-        planned_clouds.append(clouds[0].copy())
-        return [(grasp_poses.copy(), grasp_scores.copy(), ["diff"], None)]
+        planner_batch_sizes.append(len(clouds))
+        return [
+            (np.stack([top_down, from_below, from_below]), np.array([0.9, 0.8, 0.7]), ["diff"] * 3, None),
+            (np.stack([top_down, top_down, top_down]), np.array([0.95, 0.9, 0.85]), ["diff"] * 3, None),
+            (np.stack([top_down, top_down]), np.array([0.88, 0.82]), ["diff"] * 2, None),
+        ]
 
     def fake_collision_filter(**kwargs):
-        collision_calls.append(len(collision_calls))
-        # First (highest-confidence) object has all grasps colliding; second succeeds.
-        if len(collision_calls) == 1:
-            return np.array([False])
-        return np.array([True])
+        n = len(kwargs["grasp_poses"])
+        collision_grasp_counts.append(n)
+        # First checked object (obj 1, 3 grasps) all collide; second checked (obj 2, 2 grasps) succeeds.
+        if len(collision_grasp_counts) == 1:
+            return np.zeros((n,), dtype=bool)
+        return np.array([True, False], dtype=bool)
 
     monkeypatch.setattr(realsense_demo, "run_planner_on_batch", fake_planner)
     monkeypatch.setattr(realsense_demo, "filter_colliding_grasps", fake_collision_filter)
@@ -439,15 +447,15 @@ def test_run_grasp_estimation_starts_with_highest_confidence_and_falls_back(monk
         lambda mesh, count: (np.zeros((count, 3)), None),
     )
 
-    pc_low = np.array([[1.0, 0.0, 1.0]], dtype=np.float32)
-    pc_high = np.array([[2.0, 0.0, 1.0]], dtype=np.float32)
-    pc_mid = np.array([[3.0, 0.0, 1.0]], dtype=np.float32)
+    pc_0 = np.array([[0.0, 0.0, 1.0], [0.20, 0.20, 1.0]], dtype=np.float32)
+    pc_1 = np.array([[0.0, 0.0, 1.0], [0.03, 0.03, 1.0]], dtype=np.float32)
+    pc_2 = np.array([[0.0, 0.0, 1.0], [0.08, 0.08, 1.0]], dtype=np.float32)
     mask = np.array([[True, False], [False, False]])
     filtered_depth = np.array([[1000, 2000], [3000, 0]], dtype=np.uint16)
     intrinsics = SimpleNamespace(fx=100.0, fy=100.0, ppx=0.0, ppy=0.0)
 
     results = realsense_demo.run_grasp_estimation(
-        [pc_low, pc_high, pc_mid],
+        [pc_0, pc_1, pc_2],
         [mask, mask, mask],
         filtered_depth,
         intrinsics,
@@ -455,13 +463,13 @@ def test_run_grasp_estimation_starts_with_highest_confidence_and_falls_back(monk
         np.eye(4),
         SimpleNamespace(get_gripper_info=lambda: gripper),
         args,
-        object_scores=[0.4, 0.95, 0.8],
+        object_scores=[0.95, 0.4, 0.8],
     )
 
-    # Should try pc_high (0.95) first, fail, fallback to pc_mid (0.8), succeed, and skip pc_low (0.4).
-    assert len(planned_clouds) == 2
-    np.testing.assert_array_equal(planned_clouds[0], pc_high)
-    np.testing.assert_array_equal(planned_clouds[1], pc_mid)
+    # All 3 objects predicted in a single batched planner call
+    assert planner_batch_sizes == [3]
+    # Collision checks run descending by prefiltered grasp count: obj 1 (3), then obj 2 (2), skipping obj 0 (1)
+    assert collision_grasp_counts == [3, 2]
     assert len(results[0][0]) == 0
     assert len(results[1][0]) == 0
     assert len(results[2][0]) == 1
@@ -853,11 +861,12 @@ def test_realsense_demo_bin_mode_filters_bin_background_objects(monkeypatch):
     bg_mask = np.ones((4, 4), dtype=bool)
     part_mask = np.zeros((4, 4), dtype=bool)
     part_mask[0, :2] = True
+    part_pc = np.tile(np.array([[0.1, 0.1, 0.65]], dtype=np.float32), (10, 1))
     monkeypatch.setattr(
         realsense_demo,
         "segment_frame_to_point_clouds",
         lambda *a, **kw: (
-            [np.ones((10, 3), dtype=np.float32), np.ones((10, 3), dtype=np.float32) * 0.1],
+            [np.ones((10, 3), dtype=np.float32), part_pc],
             [0.95, 0.85],
             [bg_mask, part_mask],
         ),
@@ -874,7 +883,7 @@ def test_realsense_demo_bin_mode_filters_bin_background_objects(monkeypatch):
     realsense_demo.main(args)
 
     assert len(passed_pcs) == 1
-    np.testing.assert_allclose(passed_pcs[0], np.ones((10, 3), dtype=np.float32) * 0.1)
+    np.testing.assert_allclose(passed_pcs[0], part_pc)
 
 
 def test_perception_service_updates_viser_state_segmentation_and_scene(monkeypatch):
@@ -973,36 +982,53 @@ def test_perception_service_updates_viser_state_segmentation_and_scene(monkeypat
 def test_filter_grasps_containing_object_rejects_floating_grasps():
     # Object cluster centered at (0, 0, 0.135)
     rng = np.random.default_rng(0)
-    object_pc = np.array([0.0, 0.0, 0.135], dtype=np.float32) + rng.uniform(-0.005, 0.005, size=(20, 3)).astype(np.float32)
+    object_pc = np.array([0.0, 0.0, 0.135], dtype=np.float32) + rng.uniform(-0.005, 0.005, size=(40, 3)).astype(np.float32)
 
-    # Grasp 0 is right on the object (identity pose -> grasp_volume covers [0, 0, 0.135])
-    # Grasp 1 is floating 30 cm away in empty air
+    # Grasp 0: centered on the object (points strictly between the blades) -> keep
+    # Grasp 1: shifted so object points only graze/penetrate the blade at x ≈ 0.023 -> reject
+    # Grasp 2: floating 30 cm away in empty air -> reject
     grasp_on_obj = np.eye(4, dtype=np.float32)
+    grasp_blade_only = np.eye(4, dtype=np.float32)
+    grasp_blade_only[:3, 3] = [-0.026, 0.0, 0.0]
     grasp_floating = np.eye(4, dtype=np.float32)
     grasp_floating[:3, 3] = [0.30, 0.0, 0.0]
-    grasps = np.stack([grasp_on_obj, grasp_floating], axis=0)
+    grasps = np.stack([grasp_on_obj, grasp_blade_only, grasp_floating], axis=0)
 
     grasp_volume = [
         np.array([-0.025, -0.0115, 0.125], dtype=np.float32),
         np.array([0.025, 0.0115, 0.150], dtype=np.float32),
     ]
 
-    keep = realsense_demo.filter_grasps_containing_object(object_pc, grasps, grasp_volume, min_points=5)
+    keep = realsense_demo.filter_grasps_containing_object(
+        object_pc, grasps, grasp_volume, min_points=30, blade_margin_m=0.005
+    )
 
-    np.testing.assert_array_equal(keep, [True, False])
+    np.testing.assert_array_equal(keep, [True, False, False])
 
 
 def test_filter_grasps_from_above_rejects_upward_approaches():
-    top_down = np.diag([1.0, -1.0, -1.0, 1.0]).astype(np.float32)   # approach Z = -1 (from above)
-    horizontal = np.array(
-        [[0, 0, 1, 0], [0, 1, 0, 0], [-1, 0, 0, 0], [0, 0, 0, 1]], dtype=np.float32
-    )  # approach Z = 0
-    from_below = np.eye(4, dtype=np.float32)                        # approach Z = +1 (from below)
+    def _tilt_from_top_down(deg):
+        rad = np.deg2rad(deg)
+        T = np.eye(4, dtype=np.float32)
+        T[:3, :3] = np.array(
+            [[np.cos(rad), 0, np.sin(rad)], [0, -1, 0], [np.sin(rad), 0, -np.cos(rad)]],
+            dtype=np.float32,
+        )
+        return T
 
-    grasps = np.stack([top_down, horizontal, from_below], axis=0)
-    keep = realsense_demo.filter_grasps_from_above(grasps)
+    grasps = np.stack(
+        [
+            _tilt_from_top_down(0.0),    # straight top-down (approach Z = -1.0) -> keep
+            _tilt_from_top_down(45.0),   # 45 deg tilt (approach Z = -0.707) -> keep
+            _tilt_from_top_down(75.0),   # 75 deg side grasp (approach Z = -0.259) -> reject at 60 deg
+            _tilt_from_top_down(90.0),   # horizontal (approach Z = 0.0) -> reject at 60 deg
+            _tilt_from_top_down(180.0),  # from below (approach Z = +1.0) -> reject
+        ],
+        axis=0,
+    )
+    keep = realsense_demo.filter_grasps_from_above(grasps, max_approach_angle_deg=60.0)
 
-    np.testing.assert_array_equal(keep, [True, True, False])
+    np.testing.assert_array_equal(keep, [True, True, False, False, False])
 
 
 def test_filter_bin_background_objects_discards_flat_bin_floor_patch():
@@ -1039,10 +1065,27 @@ def test_filter_bin_background_objects_discards_flat_bin_floor_patch():
         [np.linspace(0.10, 0.16, 20), np.linspace(0.05, 0.10, 20), np.full(20, 0.04)]
     ).astype(np.float32)
 
+    # Object 2: rim artifact within 3 cm of the AprilTag (tag at z = 0.20 m -> artifact at z = 0.18 m)
+    tag_pose = np.eye(4, dtype=np.float64)
+    tag_pose[:3, 3] = [0.0, 0.0, 0.20]
+    scene_geometry["tag_pose_camera"] = tag_pose
+    rim_mask = np.zeros((10, 10), dtype=bool)
+    rim_mask[0:2, 8:10] = True
+    rim_pc = np.column_stack(
+        [np.linspace(0.0, 0.05, 20), np.linspace(0.0, 0.05, 20), np.full(20, 0.18)]
+    ).astype(np.float32)
+
+    # Object 3: bin wall spanning ~90% of bin length (0.27 m) but thin in width (0.01 m) at mid-height (0.08 m)
+    wall_mask = np.zeros((10, 10), dtype=bool)
+    wall_mask[0, :9] = True
+    wall_pc = np.column_stack(
+        [np.linspace(0.01, 0.28, 20), np.full(20, 0.005), np.full(20, 0.08)]
+    ).astype(np.float32)
+
     pcs, scores, masks = filter_bin_background_objects(
-        [floor_pc, part_pc],
-        [0.95, 0.88],
-        [floor_mask, part_mask],
+        [floor_pc, part_pc, rim_pc, wall_pc],
+        [0.95, 0.88, 0.91, 0.90],
+        [floor_mask, part_mask, rim_mask, wall_mask],
         scene_geometry,
         keep_mask,
         np.eye(4, dtype=np.float64),
@@ -1095,6 +1138,165 @@ def test_project_unsegmented_to_bin_floor_flattens_shadow_artifacts():
     assert projected[1, 2] == pytest.approx(0.70)  # Shallow shadow (<= 3 cm) grounded to bin floor
     assert projected[1, 3] == pytest.approx(0.60)  # Physical bin wall (> 3 cm) preserved
     assert projected[0, 0] == pytest.approx(0.0)   # Invalid depth remains 0
+
+
+def test_segment_valid_objects_crops_to_roi_and_restores_full_mask():
+    import torch
+    from utils.scene_filters import segment_valid_objects
+
+    color = np.zeros((100, 120, 3), dtype=np.uint8)
+    valid_mask = np.zeros((100, 120), dtype=bool)
+    valid_mask[30:50, 40:70] = True  # 20x30 ROI
+
+    seen_shapes = []
+
+    def fake_model(img, **kwargs):
+        seen_shapes.append(img.shape)
+        h, w = img.shape[:2]
+        prop = np.zeros((1, h, w), dtype=np.float32)
+        prop[0, 5:15, 10:20] = 1.0
+        return [
+            SimpleNamespace(
+                masks=SimpleNamespace(data=torch.from_numpy(prop)),
+                boxes=SimpleNamespace(conf=torch.tensor([0.91])),
+            )
+        ]
+
+    masks, confs = segment_valid_objects(fake_model, color, valid_mask, device="cpu", roi_pad=5)
+
+    # Cropped ROI should be (20 + 10, 30 + 10, 3) = (30, 40, 3)
+    assert seen_shapes == [(30, 40, 3)]
+    assert len(masks) == 1
+    assert confs == [pytest.approx(0.91)]
+    assert masks[0].shape == (100, 120)
+    # y0=25, x0=35 -> proposal [5:15, 10:20] maps to full-image [30:40, 45:55]
+    assert np.all(masks[0][30:40, 45:55])
+    assert np.count_nonzero(masks[0]) == 100
+
+
+def test_perception_service_bin_picking_retry_uses_cached_next_object_and_exhausts(monkeypatch):
+    from unittest.mock import MagicMock
+
+    monkeypatch.setitem(sys.modules, "zmq", MagicMock())
+    import utils.perception as perception
+
+    args = SimpleNamespace(
+        fastsam_model="FastSAM-s.pt",
+        ffs_model=None,
+        emitter=True,
+        planner="graspmoe",
+        grasp_threshold=0.3,
+        num_grasps=10,
+        topk_num_grasps=-1,
+        moe_num_yaws=18,
+        moe_z_offsets_cm="-2,-1",
+        moe_outlier_threshold=0.014,
+        moe_obb_mode="advanced",
+        moe_skip_obb_rule="never",
+        moe_obb_density="dense",
+        moe_obb_position_spacing_cm=1.2,
+        max_approach_angle_deg=60.0,
+        min_grasp_object_points=1,
+        collision_threshold=0.004,
+        num_collision_samples=10,
+        max_scene_points=100,
+        num_bin_points=8,
+        min_object_points=5,
+    )
+    service = perception.PerceptionService(args)
+    service.camera_to_tcp = np.eye(4, dtype=np.float64)
+    service.gripper_surface_points = np.zeros((10, 3), dtype=np.float32)
+    service.grasp_sampler = SimpleNamespace(get_gripper_info=lambda: SimpleNamespace(collision_mesh=object()))
+    monkeypatch.setattr(service, "load_models", lambda: None)
+
+    capture_calls = []
+    color = np.zeros((10, 10, 3), dtype=np.uint8)
+    depth = np.ones((10, 10), dtype=np.float32) * 0.65
+    intrinsics = SimpleNamespace(fx=100.0, fy=100.0, ppx=5.0, ppy=5.0)
+    monkeypatch.setattr(
+        service,
+        "capture_stereo_frame",
+        lambda: (capture_calls.append(1) or (color, depth, intrinsics, 1.0)),
+    )
+
+    vertices_camera = np.array(
+        [
+            [0.0, 0.0, 0.5], [0.4, 0.0, 0.5], [0.4, 0.2, 0.5], [0.0, 0.2, 0.5],
+            [0.0, 0.0, 0.7], [0.4, 0.0, 0.7], [0.4, 0.2, 0.7], [0.0, 0.2, 0.7],
+        ],
+        dtype=np.float64,
+    )
+    scene_geometry = {
+        "tag_id": 0,
+        "bin_name": "LiU Blue",
+        "part": "part_a",
+        "vertices_camera": vertices_camera,
+        "faces": np.array([[0, 1, 2]]),
+        "z_axis_camera": np.array([0.0, 0.0, -1.0]),
+    }
+    monkeypatch.setattr(
+        perception,
+        "filter_scene_frame",
+        lambda *a, **kw: (color, depth, np.ones((10, 10), dtype=bool), scene_geometry),
+    )
+    monkeypatch.setattr(perception, "camera_to_planner_transform", lambda *a, **kw: np.eye(4))
+
+    mask0 = np.zeros((10, 10), dtype=bool)
+    mask0[2:4, 2:4] = True
+    mask1 = np.zeros((10, 10), dtype=bool)
+    mask1[6:8, 6:8] = True
+    pc0 = np.tile(np.array([[0.1, 0.1, 0.65]], dtype=np.float32), (10, 1))
+    pc1 = np.tile(np.array([[0.2, 0.1, 0.65]], dtype=np.float32), (10, 1))
+    monkeypatch.setattr(
+        perception,
+        "segment_frame_to_point_clouds",
+        lambda *a, **kw: ([pc0, pc1], [0.9, 0.85], [mask0, mask1]),
+    )
+    monkeypatch.setattr(perception, "sample_bin_collision_points", lambda *a, **kw: np.zeros((8, 3), dtype=np.float32))
+
+    # Obj 0 has 2 top-down grasps (tried first), Obj 1 has 1 top-down grasp (tried on success=False)
+    g0 = np.diag([1.0, -1.0, -1.0, 1.0]).astype(np.float32)
+    g0[:3, 3] = [0.1, 0.1, 0.65]
+    g1 = np.diag([1.0, -1.0, -1.0, 1.0]).astype(np.float32)
+    g1[:3, 3] = [0.2, 0.1, 0.65]
+    monkeypatch.setattr(
+        realsense_demo,
+        "run_planner_on_batch",
+        lambda clouds, *a, **kw: [
+            (np.stack([g0, g0]), np.array([0.9, 0.8], dtype=np.float32), ["obb", "obb"], None),
+            (np.stack([g1]), np.array([0.85], dtype=np.float32), ["obb"], None),
+        ],
+    )
+    monkeypatch.setattr(
+        realsense_demo,
+        "filter_colliding_grasps",
+        lambda **kw: np.ones((len(kw["grasp_poses"]),), dtype=bool),
+    )
+
+    # 1st call (success=True): captures once, returns obj 0
+    r1 = service.handle_request({"service": "bin-picking", "part": "part_a", "success": True})
+    assert len(capture_calls) == 1
+    assert r1["reused_cache"] is False
+    assert r1["selected_object_index"] == 0
+    assert r1["num_grasps"] == 2
+
+    # 2nd call (success=False): skips camera capture, returns obj 1 from cache
+    r2 = service.handle_request({"service": "bin-picking", "part": "part_a", "success": False})
+    assert len(capture_calls) == 1
+    assert r2["reused_cache"] is True
+    assert r2["exhausted_cached_objects"] is False
+    assert r2["selected_object_index"] == 1
+    assert r2["num_grasps"] == 1
+
+    # 3rd call (success=False): all cached objects exhausted -> Option A returns num_grasps=0 and clears cache
+    r3 = service.handle_request({"service": "bin-picking", "part": "part_a", "success": False})
+    assert len(capture_calls) == 1
+    assert r3["reused_cache"] is True
+    assert r3["exhausted_cached_objects"] is True
+    assert r3["num_grasps"] == 0
+    assert service._bin_picking_cache is None
+
+
 
 
 
