@@ -48,6 +48,9 @@ MIN_OBJECT_POINTS = 100
 DEFAULT_COLLISION_THRESHOLD_M = 0.004
 DEFAULT_NUM_COLLISION_SAMPLES = 2000
 DEFAULT_MAX_SCENE_POINTS = 8192
+DEFAULT_LOCAL_COLLISION_MARGIN_M = 0.08
+DEFAULT_LOCAL_COLLISION_VOXEL_M = 0.002
+DEFAULT_MAX_LOCAL_SCENE_POINTS = 16384
 DEFAULT_NUM_BIN_POINTS = 12000
 DEFAULT_MIN_GRASP_OBJECT_POINTS = 100
 DEFAULT_GRASP_BLADE_MARGIN_M = 0.005
@@ -99,7 +102,10 @@ def parse_args():
     # 3. Collision Filtering & Scene Point Limits
     parser.add_argument("--collision-threshold", type=float, default=DEFAULT_COLLISION_THRESHOLD_M, help="Min gripper-to-scene distance (m).")
     parser.add_argument("--num-collision-samples", type=int, default=DEFAULT_NUM_COLLISION_SAMPLES, help="Gripper surface sample count.")
-    parser.add_argument("--max-scene-points", type=int, default=DEFAULT_MAX_SCENE_POINTS, help="Max filtered depth scene points per check.")
+    parser.add_argument("--max-scene-points", type=int, default=DEFAULT_MAX_SCENE_POINTS, help="Max global filtered depth scene points per check.")
+    parser.add_argument("--local-collision-margin", type=float, default=DEFAULT_LOCAL_COLLISION_MARGIN_M, help="3D margin (m) around the target object kept at dense resolution for collision checking.")
+    parser.add_argument("--local-collision-voxel", type=float, default=DEFAULT_LOCAL_COLLISION_VOXEL_M, help="Uniform voxel spacing (m) for the dense local collision cloud around the grasped object.")
+    parser.add_argument("--max-local-scene-points", type=int, default=DEFAULT_MAX_LOCAL_SCENE_POINTS, help="Max dense local scene points around the target object for collision checking.")
     parser.add_argument("--num-bin-points", type=int, default=DEFAULT_NUM_BIN_POINTS, help="Synthetic bin surface sample count (separate from --max-scene-points).")
     parser.add_argument("--min-object-points", type=int, default=MIN_OBJECT_POINTS, help="Min valid depth points per object.")
 
@@ -337,6 +343,56 @@ def create_grasp_sampler(args):
     print(f"Loading gripper: {args.gripper_name}")
     return GraspGenXSampler(model_cfg, args.gripper_name, assets_dir=str(assets_dir), use_tensorrt=args.tensorrt, tensorrt_precision=args.tensorrt_precision)
 
+def _voxel_downsample_points(points, voxel_size_m):
+    """Uniformly deduplicate an (N, 3) point cloud on a 3D voxel grid."""
+    pts = np.asarray(points, dtype=np.float32).reshape(-1, 3)
+    if len(pts) == 0 or voxel_size_m <= 0.0:
+        return pts
+    coords = np.floor(pts / float(voxel_size_m)).astype(np.int64)
+    shifted = coords - coords.min(axis=0)
+    dims = shifted.max(axis=0) + 1
+    if int(dims[0]) * int(dims[1]) * int(dims[2]) < (1 << 62):
+        keys = (shifted[:, 0] * dims[1] + shifted[:, 1]) * dims[2] + shifted[:, 2]
+        _, unique_idx = np.unique(keys, return_index=True)
+    else:
+        _, unique_idx = np.unique(coords, axis=0, return_index=True)
+    return pts[unique_idx]
+
+
+def build_dense_local_collision_cloud(
+    full_scene_planner,
+    object_pc_planner,
+    margin_m=DEFAULT_LOCAL_COLLISION_MARGIN_M,
+    voxel_size_m=DEFAULT_LOCAL_COLLISION_VOXEL_M,
+    max_points=DEFAULT_MAX_LOCAL_SCENE_POINTS,
+):
+    """Build a dense, uniformly spaced collision point cloud around the target object.
+
+    Extracts all full-resolution scene depth points within ``margin_m`` of the target
+    object's 3D bounding box (covering the grasped part, its mask boundary, and any
+    adjacent/touching obstacles), combines them with the target object cloud, and
+    uniformly voxel-deduplicates at ``voxel_size_m`` so tiny protrusions and edges
+    are not lost to global random downsampling.
+    """
+    obj_pts = np.asarray(object_pc_planner, dtype=np.float32).reshape(-1, 3)
+    if len(obj_pts) == 0:
+        return np.empty((0, 3), dtype=np.float32)
+
+    if full_scene_planner is not None and len(full_scene_planner) > 0:
+        scene_pts = np.asarray(full_scene_planner, dtype=np.float32).reshape(-1, 3)
+        lo = obj_pts.min(axis=0) - float(margin_m)
+        hi = obj_pts.max(axis=0) + float(margin_m)
+        in_box = np.all((scene_pts >= lo) & (scene_pts <= hi), axis=1)
+        local_pts = np.concatenate((obj_pts, scene_pts[in_box]), axis=0) if np.any(in_box) else obj_pts
+    else:
+        local_pts = obj_pts
+
+    local_pts = _voxel_downsample_points(local_pts, voxel_size_m)
+    if max_points > 0 and len(local_pts) > max_points:
+        local_pts = local_pts[np.random.choice(len(local_pts), max_points, replace=False)]
+    return local_pts.astype(np.float32, copy=False)
+
+
 def prepare_grasp_batch(
     object_point_clouds,
     filtered_depth,
@@ -365,8 +421,9 @@ def prepare_grasp_batch(
     filtered_valid_mask = np.isfinite(filtered_depth) & (filtered_depth > 0)
     if bin_collision_points is None:
         bin_collision_points = np.empty((0, 3), dtype=np.float32)
-    collision_scene = depth_mask_to_point_cloud(filtered_depth, filtered_valid_mask, intrinsics, depth_scale)
-    collision_scene = transform_point_cloud(collision_scene, camera_to_planner)
+    full_scene_planner = depth_mask_to_point_cloud(filtered_depth, filtered_valid_mask, intrinsics, depth_scale)
+    full_scene_planner = transform_point_cloud(full_scene_planner, camera_to_planner)
+    collision_scene = full_scene_planner
     if len(collision_scene) > args.max_scene_points:
         collision_scene = collision_scene[np.random.choice(len(collision_scene), args.max_scene_points, replace=False)]
     collision_scene = np.concatenate((collision_scene, bin_collision_points), axis=0)
@@ -408,6 +465,7 @@ def prepare_grasp_batch(
         "prefilter_counts": prefilter_counts,
         "order": order,
         "next_cursor": 0,
+        "full_scene_planner": full_scene_planner,
         "collision_scene": collision_scene,
         "gripper_surface_points": gripper_surface_points,
         "tool_tcp": tool_tcp,
@@ -422,10 +480,15 @@ def select_next_collision_free_object(batch_state, args):
     prefilters = batch_state["prefilters"]
     prefilter_counts = batch_state["prefilter_counts"]
     order = batch_state["order"]
+    full_scene_planner = batch_state.get("full_scene_planner")
     collision_scene = batch_state["collision_scene"]
     gripper_surface_points = batch_state["gripper_surface_points"]
     tool_tcp = batch_state["tool_tcp"]
     camera_from_planner = batch_state["camera_from_planner"]
+
+    local_margin_m = float(getattr(args, "local_collision_margin", DEFAULT_LOCAL_COLLISION_MARGIN_M))
+    local_voxel_m = float(getattr(args, "local_collision_voxel", DEFAULT_LOCAL_COLLISION_VOXEL_M))
+    max_local_pts = int(getattr(args, "max_local_scene_points", DEFAULT_MAX_LOCAL_SCENE_POINTS))
 
     empty_entry = (np.empty((0, 4, 4), dtype=np.float32), np.empty((0,), dtype=np.float32), [], None)
     results = [empty_entry for _ in object_pcs_planner]
@@ -442,12 +505,16 @@ def select_next_collision_free_object(batch_state, args):
         grasps, scores, tags, obb = batch_predictions[idx]
         prefilter = prefilters[idx]
 
-        # Ensure dense target-object points are always present in the collision scene (avoiding downsampling blind spots)
-        obj_coll_pts = object_pc_planner
-        max_obj_coll = max(1, args.max_scene_points // 2)
-        if len(obj_coll_pts) > max_obj_coll:
-            obj_coll_pts = obj_coll_pts[np.random.choice(len(obj_coll_pts), max_obj_coll, replace=False)]
-        obj_collision_scene = np.concatenate((collision_scene, obj_coll_pts), axis=0)
+        # Build a dense, uniformly voxelized point cloud around the target part and its
+        # immediate neighborhood so tiny features and adjacent parts aren't lost to downsampling
+        local_dense_pts = build_dense_local_collision_cloud(
+            full_scene_planner,
+            object_pc_planner,
+            margin_m=local_margin_m,
+            voxel_size_m=local_voxel_m,
+            max_points=max_local_pts,
+        )
+        obj_collision_scene = np.concatenate((collision_scene, local_dense_pts), axis=0)
 
         collision_free = np.zeros((len(grasps),), dtype=bool)
         collision_free[prefilter] = filter_colliding_grasps(

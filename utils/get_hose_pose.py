@@ -365,17 +365,23 @@ def generate_hose_grasps(
     pose_info: dict,
     num_angles: int = 9,
     max_roll_deg: float = 75.0,
+    num_yaw_angles: int = 5,
+    max_yaw_deg: float = 20.0,
 ) -> np.ndarray:
-    """Generate parallel-gripper grasp poses at the hose center, rotated around the centerline (Y).
+    """Generate parallel-gripper grasp poses at the hose center.
+
+    Sweeps roll angles around the hose centerline (Y) and, for each roll pose,
+    sweeps yaw angles around the grasp's local Z (approach) axis relative to
+    the center grasp point to tolerate centerline misalignment.
 
     Each pose has:
     - Origin at the hose center
-    - Y axis along the hose centerline
-    - X axis perpendicular to the centerline (jaw closing direction)
-    - Z axis perpendicular to the centerline (approach direction, rotated by angle around Y)
+    - Z axis perpendicular to the centerline (approach direction, rotated by roll around Y)
+    - X/Y axes rotated by yaw around local Z (jaw closing / centerline directions)
 
     Returns:
-        grasps: (K, 4, 4) float64 homogeneous grasp matrices ordered by |angle| ascending.
+        grasps: (K, 4, 4) float64 homogeneous grasp matrices ordered by
+            (|roll|, |yaw|) ascending so nominal 0-deg alignment comes first.
     """
     base_pose = np.asarray(pose_info["pose_camera"], dtype=np.float64)
     x0 = base_pose[:3, 0]
@@ -383,25 +389,39 @@ def generate_hose_grasps(
     z0 = base_pose[:3, 2]  # base approach (into hose)
     origin = base_pose[:3, 3]
 
-    if num_angles <= 1:
-        angles_deg = [0.0]
+    if num_angles <= 1 or max_roll_deg <= 0.0:
+        roll_angles_deg = [0.0]
     else:
-        angles_deg = np.linspace(-max_roll_deg, max_roll_deg, num_angles).tolist()
-        angles_deg.sort(key=lambda a: (abs(a), a))
+        roll_angles_deg = np.linspace(-max_roll_deg, max_roll_deg, num_angles).tolist()
+        roll_angles_deg.sort(key=lambda a: (abs(a), a))
 
-    grasps = np.empty((len(angles_deg), 4, 4), dtype=np.float64)
-    for i, deg in enumerate(angles_deg):
-        rad = np.deg2rad(deg)
-        c, s = float(np.cos(rad)), float(np.sin(rad))
-        z_rot = c * z0 + s * x0
-        x_rot = -s * z0 + c * x0
+    if num_yaw_angles <= 1 or max_yaw_deg <= 0.0:
+        yaw_angles_deg = [0.0]
+    else:
+        yaw_angles_deg = np.linspace(-max_yaw_deg, max_yaw_deg, num_yaw_angles).tolist()
+        yaw_angles_deg.sort(key=lambda a: (abs(a), a))
 
-        T = np.eye(4, dtype=np.float64)
-        T[:3, 0] = x_rot
-        T[:3, 1] = y0
-        T[:3, 2] = z_rot
-        T[:3, 3] = origin
-        grasps[i] = T
+    grasps = np.empty((len(roll_angles_deg) * len(yaw_angles_deg), 4, 4), dtype=np.float64)
+    idx = 0
+    for roll_deg in roll_angles_deg:
+        roll_rad = np.deg2rad(roll_deg)
+        cr, sr = float(np.cos(roll_rad)), float(np.sin(roll_rad))
+        z_rot = cr * z0 + sr * x0
+        x_rot = -sr * z0 + cr * x0
+
+        for yaw_deg in yaw_angles_deg:
+            yaw_rad = np.deg2rad(yaw_deg)
+            cy, sy = float(np.cos(yaw_rad)), float(np.sin(yaw_rad))
+            x_final = cy * x_rot + sy * y0
+            y_final = -sy * x_rot + cy * y0
+
+            T = np.eye(4, dtype=np.float64)
+            T[:3, 0] = x_final
+            T[:3, 1] = y_final
+            T[:3, 2] = z_rot
+            T[:3, 3] = origin
+            grasps[idx] = T
+            idx += 1
 
     return grasps
 
@@ -660,8 +680,9 @@ def run_sequential_hose_collision_check(
         grasps_base_cam = grasps_tcp_cam @ tcp_to_base
         grasps_base_planner = np.einsum("ij,kjl->kil", camera_to_planner, grasps_base_cam)
 
-        # Rank most vertical top-down grasps first (in Z-up planner frame, approach Z closest to -1)
-        vert_order = np.argsort(grasps_base_planner[:, 2, 2])
+        # Rank most vertical top-down grasps first (in Z-up planner frame, approach Z closest to -1).
+        # Use stable sort so among equal-tilt Z-yaw variants, nominal 0-deg alignment stays first.
+        vert_order = np.argsort(grasps_base_planner[:, 2, 2], kind="stable")
         grasps_tcp_cam = grasps_tcp_cam[vert_order]
         grasps_base_cam = grasps_base_cam[vert_order]
         grasps_base_planner = grasps_base_planner[vert_order]
@@ -794,6 +815,8 @@ def run(args):
                 pose_info,
                 num_angles=args.num_grasp_angles,
                 max_roll_deg=args.max_grasp_roll_deg,
+                num_yaw_angles=args.num_grasp_yaws,
+                max_yaw_deg=args.max_grasp_yaw_deg,
             )
             hoses.append(pose_info)
 
@@ -977,7 +1000,7 @@ def parse_args():
     parser.add_argument(
         "--bin-wall-margin",
         type=float,
-        default=0.02,
+        default=0.01,
         help="Discard segmented objects within +/- this 3D distance (m) of the synthetic bin walls/floor.",
     )
     parser.add_argument(
@@ -1041,8 +1064,20 @@ def parse_args():
         help="Max rotation angle (deg) around the hose centerline on each side of the base approach.",
     )
     parser.add_argument(
+        "--num-grasp-yaws",
+        type=int,
+        default=5,
+        help="Number of yaw rotations around local Z per roll angle to tolerate centerline misalignment.",
+    )
+    parser.add_argument(
+        "--max-grasp-yaw-deg",
+        type=float,
+        default=20.0,
+        help="Max yaw rotation angle (deg) around each grasp's local Z axis relative to the hose center.",
+    )
+    parser.add_argument(
         "--gripper-name",
-        default="robotiq_hande",
+        default="robotiq_hande_ext",
         help="Gripper asset name for GraspGenX collision checking.",
     )
     parser.add_argument(
@@ -1093,7 +1128,7 @@ def parse_args():
         default=0.005,
         help="Height threshold (m) above the fitted table plane (table mode only).",
     )
-    parser.add_argument("--viser-port", type=int, default=8080, help="Viser server port.")
+    parser.add_argument("--viser-port", type=int, default=8085, help="Viser server port.")
     return parser.parse_args()
 
 

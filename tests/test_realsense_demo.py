@@ -1297,6 +1297,80 @@ def test_perception_service_bin_picking_retry_uses_cached_next_object_and_exhaus
     assert service._bin_picking_cache is None
 
 
+def test_generate_hose_grasps_sweeps_roll_and_local_z_yaw():
+    from utils.get_hose_pose import generate_hose_grasps
+
+    origin = np.array([0.1, -0.05, 0.55], dtype=np.float64)
+    base_pose = np.eye(4, dtype=np.float64)
+    base_pose[:3, 3] = origin
+    pose_info = {"pose_camera": base_pose}
+
+    grasps = generate_hose_grasps(
+        pose_info,
+        num_angles=3,
+        max_roll_deg=30.0,
+        num_yaw_angles=5,
+        max_yaw_deg=20.0,
+    )
+
+    assert grasps.shape == (15, 4, 4)
+
+    # Every grasp stays anchored at the hose center and has a valid right-handed rotation
+    for T in grasps:
+        np.testing.assert_allclose(T[:3, 3], origin, atol=1e-12)
+        R = T[:3, :3]
+        np.testing.assert_allclose(R.T @ R, np.eye(3), atol=1e-12)
+        assert np.isclose(np.linalg.det(R), 1.0, atol=1e-12)
+
+    # First 5 grasps are roll=0 deg with yaws [0, -10, +10, -20, +20] deg around local Z
+    roll0_grasps = grasps[:5]
+    expected_yaws = [0.0, -10.0, 10.0, -20.0, 20.0]
+    for T, yaw_deg in zip(roll0_grasps, expected_yaws):
+        # Local Z (approach) is unchanged by Z-yaw rotation
+        np.testing.assert_allclose(T[:3, 2], [0.0, 0.0, 1.0], atol=1e-12)
+        rad = np.deg2rad(yaw_deg)
+        np.testing.assert_allclose(T[:3, 0], [np.cos(rad), np.sin(rad), 0.0], atol=1e-12)
+        np.testing.assert_allclose(T[:3, 1], [-np.sin(rad), np.cos(rad), 0.0], atol=1e-12)
+
+    # For roll=-30 deg (grasps[5:10]), all 5 yaw variants share the same tilted approach Z
+    for T in grasps[5:10]:
+        np.testing.assert_allclose(T[:3, 2], grasps[5, :3, 2], atol=1e-12)
+        # Yaw angle around local Z relative to the nominal yaw=0 pose is within +/-20 deg
+        rel = grasps[5, :3, :3].T @ T[:3, :3]
+        yaw_actual = np.rad2deg(np.arctan2(rel[1, 0], rel[0, 0]))
+        assert abs(yaw_actual) <= 20.0 + 1e-9
+
+
+def test_build_dense_local_collision_cloud_keeps_object_and_nearby_scene_dense():
+    # Target object centered at (0, 0, 0.05)
+    gx, gy = np.meshgrid(np.linspace(-0.02, 0.02, 21), np.linspace(-0.02, 0.02, 21))
+    obj_pts = np.column_stack([gx.ravel(), gy.ravel(), np.full(gx.size, 0.05)]).astype(np.float32)
+
+    # Nearby adjacent obstacle 3 cm away (within 8 cm margin) + far obstacle 30 cm away (outside margin)
+    near_obstacle = np.array([[0.05, 0.0, 0.05], [0.053, 0.0, 0.05]], dtype=np.float32)
+    far_obstacle = np.array([[0.35, 0.35, 0.05]], dtype=np.float32)
+    full_scene = np.concatenate([obj_pts, near_obstacle, far_obstacle], axis=0)
+
+    local_dense = realsense_demo.build_dense_local_collision_cloud(
+        full_scene,
+        obj_pts,
+        margin_m=0.08,
+        voxel_size_m=0.002,
+        max_points=16384,
+    )
+
+    # All nearby obstacle points are preserved (distance 0 to nearest local point)
+    for pt in near_obstacle:
+        assert np.min(np.linalg.norm(local_dense - pt, axis=1)) < 1e-5
+    # Far obstacle outside margin is excluded from the local dense crop
+    assert np.min(np.linalg.norm(local_dense - far_obstacle[0], axis=1)) > 0.25
+    # Object surface stays densely covered (every object point has a local point within 2mm)
+    dists = np.min(np.linalg.norm(obj_pts[:, None, :] - local_dense[None, :, :], axis=2), axis=1)
+    assert float(dists.max()) <= 0.003
+
+
+
+
 
 
 
