@@ -8,6 +8,7 @@ import pyrealsense2 as rs
 import torch
 import trimesh
 from ultralytics import FastSAM
+import yaml
 
 from graspgenx import get_checkpoints_version_dir
 from graspgenx.grasp_server import GraspGenXSampler
@@ -26,16 +27,18 @@ from utils.scene_filters import (
     FastFoundationStereo,
     align_depth_to_color,
     apply_table_filter,
+    camera_y_dist_to_tag,
     detect_bin_walls,
     ffs_depth_from_stereo,
     filter_bin_background_objects,
+    lift_grounded_object_points,
     project_unsegmented_to_bin_floor,
     remove_bottom_region,
     segment_valid_objects,
 )
 
 SCENE_MODES = ("table", "bin")
-BOTTOM_CROP_FRACTION = 0.20
+BOTTOM_CROP_FRACTION = 0.21
 RANSAC_DISTANCE_THRESHOLD_M = 0.005
 FASTSAM_DEFAULT_MODEL = "FastSAM.pt"
 FASTSAM_IMAGE_SIZE = 1024
@@ -74,6 +77,7 @@ def parse_args():
     parser.add_argument("--gen-pth", default=None, help="Generator checkpoint filename.")
     parser.add_argument("--dis-pth", default=None, help="Discriminator checkpoint filename.")
     parser.add_argument("--assets-dir", type=Path, default=Path(__file__).resolve().parent / "assets", help="Assets root path.")
+    parser.add_argument("--extrinsics", type=Path, default=Path(__file__).resolve().parent / "utils" / "calibrated_extrinsics.yaml", help="YAML containing camera-to-TCP extrinsics for AprilTag Y-proximity grasp ranking.")
 
     # 2. Grasp Planner & Sampling Parameters
     parser.add_argument("--planner", choices=("diffusion", "graspmoe"), default="graspmoe", help="GraspGenX planner.")
@@ -474,6 +478,65 @@ def prepare_grasp_batch(
     }
 
 
+def append_collision_free_symmetric_grasps(
+    grasps,
+    scores,
+    tags,
+    collision_scene,
+    collision_threshold,
+    gripper_surface_points,
+    pos_tol_m=0.002,
+    rot_trace_tol=2.98,
+):
+    """Generate 180-deg-around-Z symmetric twins for confirmed collision-free grasps,
+    deduplicate against existing grasps, re-run collision checking, and append survivors."""
+    if len(grasps) == 0:
+        return grasps, scores, tags
+
+    flip_z = np.diag([-1.0, -1.0, 1.0, 1.0]).astype(grasps.dtype)
+    sym_candidates = grasps @ flip_z
+
+    # Deduplicate against existing grasps and against earlier symmetric candidates
+    existing = list(grasps)
+    novel_indices = []
+    for i, cand in enumerate(sym_candidates):
+        cand_t = cand[:3, 3]
+        cand_R = cand[:3, :3]
+        is_dup = False
+        for ref in existing:
+            if float(np.linalg.norm(cand_t - ref[:3, 3])) <= pos_tol_m:
+                if float(np.trace(cand_R.T @ ref[:3, :3])) >= rot_trace_tol:
+                    is_dup = True
+                    break
+        if not is_dup:
+            novel_indices.append(i)
+            existing.append(cand)
+
+    if not novel_indices:
+        return grasps, scores, tags
+
+    novel_sym = sym_candidates[novel_indices]
+    sym_free = filter_colliding_grasps(
+        scene_pc=collision_scene,
+        grasp_poses=novel_sym,
+        collision_threshold=collision_threshold,
+        gripper_surface_points=gripper_surface_points,
+    )
+    if not np.any(sym_free):
+        return grasps, scores, tags
+
+    kept_idx = [novel_indices[j] for j, ok in enumerate(sym_free) if ok]
+    sym_grasps = sym_candidates[kept_idx]
+    sym_scores = scores[kept_idx]
+    sym_tags = [f"{tags[k]}_sym" for k in kept_idx]
+
+    return (
+        np.concatenate((grasps, sym_grasps), axis=0),
+        np.concatenate((scores, sym_scores), axis=0),
+        list(tags) + sym_tags,
+    )
+
+
 def select_next_collision_free_object(batch_state, args):
     """Run collision checks starting from batch_state['next_cursor'] and stop at the first object with valid grasps."""
     object_pcs_planner = batch_state["object_pcs_planner"]
@@ -530,6 +593,15 @@ def select_next_collision_free_object(batch_state, args):
         rejected_grasps, rejected_scores = grasps[collision_rejected], scores[collision_rejected]
         grasps, scores = grasps[valid_grasps], scores[valid_grasps]
         tags = [t for t, keep in zip(tags, valid_grasps) if keep]
+        if len(grasps) > 0:
+            grasps, scores, tags = append_collision_free_symmetric_grasps(
+                grasps,
+                scores,
+                tags,
+                collision_scene=obj_collision_scene,
+                collision_threshold=args.collision_threshold,
+                gripper_surface_points=gripper_surface_points,
+            )
         camera_grasps = transform_poses(grasps @ tool_tcp, camera_from_planner)
         camera_rejected_grasps = transform_poses(rejected_grasps @ tool_tcp, camera_from_planner)
         results[idx] = (
@@ -583,6 +655,8 @@ def visualize_frame_and_grasps(
     gripper,
     max_visualized_grasps=50,
     bin_collision_points=None,
+    scene_geometry=None,
+    camera_to_tcp=None,
 ):
     """Render the scene, sampled synthetic bin points, segmented clouds, and grasps."""
     valid_scene_mask = np.isfinite(unfiltered_depth) & (unfiltered_depth > 0)
@@ -649,7 +723,13 @@ def visualize_frame_and_grasps(
 
         if len(grasps) > 0:
             scores = np.asarray(scores)
-            order = np.argsort(np.nan_to_num(scores, nan=-np.inf))[::-1]
+            neg_scores = -np.nan_to_num(scores, nan=-np.inf)
+            tag_pose_cam = scene_geometry.get("tag_pose_camera") if isinstance(scene_geometry, dict) else None
+            if tag_pose_cam is not None and camera_to_tcp is not None:
+                y_dists = camera_y_dist_to_tag(grasps, camera_to_tcp, tag_pose_cam)
+                order = np.lexsort((neg_scores, y_dists))
+            else:
+                order = np.argsort(neg_scores, kind="stable")
             order = order[:max_visualized_grasps]
             score_colors = get_color_from_score(scores, use_255_scale=True)
             for rank, grasp_index in enumerate(order):
@@ -713,7 +793,7 @@ def main(args=None):
     depth_scale = 1.0
 
     if depth_source == "intel":
-        config.enable_stream(rs.stream.depth, 1280, 720, rs.format.z16, 15)
+        config.enable_stream(rs.stream.depth, 848, 480, rs.format.z16, 10)
         temporal_filter = rs.temporal_filter()
         temporal_filter.set_option(rs.option.filter_smooth_alpha, 0.4)
         temporal_filter.set_option(rs.option.filter_smooth_delta, 20.0)
@@ -748,8 +828,8 @@ def main(args=None):
         finally:
             pipeline.stop()
     else:
-        config.enable_stream(rs.stream.infrared, 1, 1280, 720, rs.format.y8, 15)
-        config.enable_stream(rs.stream.infrared, 2, 1280, 720, rs.format.y8, 15)
+        config.enable_stream(rs.stream.infrared, 1, 848, 480, rs.format.y8, 10)
+        config.enable_stream(rs.stream.infrared, 2, 848, 480, rs.format.y8, 10)
 
         profile = pipeline.start(config)
         depth_sensor = profile.get_device().first_depth_sensor()
@@ -799,8 +879,12 @@ def main(args=None):
             obj_pcs, obj_scores, obj_masks, scene_geometry, keep_mask, cam_to_planner
         )
         filtered_depth = project_unsegmented_to_bin_floor(
-            filtered_depth, obj_masks, scene_geometry, intrinsics, depth_scale,FLATTEN_HEIGHT
-        )
+                filtered_depth, obj_masks, scene_geometry, intrinsics, depth_scale,FLATTEN_HEIGHT
+            )
+        filtered_depth, obj_pcs = lift_grounded_object_points(
+                    filtered_depth, obj_pcs, obj_masks, scene_geometry, intrinsics, depth_scale
+                )
+        
     sam_ms = (time.perf_counter() - t_sam) * 1000.0
 
     # 6. Grasp estimation pipeline execution (collisions against filtered depth + sampled bin)
@@ -814,6 +898,24 @@ def main(args=None):
         obj_pcs, obj_masks, filtered_depth, intrinsics, depth_scale, cam_to_planner, grasp_sampler, args,
         bin_collision_points=bin_collision_points, object_scores=obj_scores
     )
+    camera_to_tcp = None
+    extrinsics_path = getattr(args, "extrinsics", None)
+    if extrinsics_path is not None and Path(extrinsics_path).exists():
+        with Path(extrinsics_path).open("r", encoding="utf-8") as handle:
+            camera_to_tcp = np.asarray(yaml.safe_load(handle)["camera_to_tcp"]["T"], dtype=np.float64)
+    tag_pose_cam = scene_geometry.get("tag_pose_camera") if isinstance(scene_geometry, dict) else None
+    if tag_pose_cam is not None and camera_to_tcp is not None:
+        reordered = []
+        for res in grasp_results:
+            g_arr, s_arr, t_list, obb_val = res[:4]
+            if len(g_arr) > 1:
+                y_dists = camera_y_dist_to_tag(g_arr, camera_to_tcp, tag_pose_cam)
+                order = np.lexsort((-np.nan_to_num(s_arr, nan=-np.inf), y_dists))
+                g_arr = g_arr[order]
+                s_arr = s_arr[order]
+                t_list = [t_list[i] for i in order]
+            reordered.append((g_arr, s_arr, t_list, obb_val, *res[4:]))
+        grasp_results = reordered
     grasp_ms = (time.perf_counter() - t_grasp) * 1000.0
     total_ms = (time.perf_counter() - t0) * 1000.0
     print(
@@ -831,7 +933,9 @@ def main(args=None):
         visualize_frame_and_grasps(
             vis, color_image, display_depth, intrinsics, depth_scale, cam_to_planner,
             obj_pcs, grasp_results, grasp_sampler.get_gripper_info(), args.max_visualized_grasps,
-            bin_collision_points=bin_collision_points
+            bin_collision_points=bin_collision_points,
+            scene_geometry=scene_geometry,
+            camera_to_tcp=camera_to_tcp,
         )
         print("Press Ctrl+C to stop the Viser server.")
         try:

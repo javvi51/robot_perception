@@ -32,9 +32,9 @@ class RealSenseStereoCamera:
     def __init__(self, width: int, height: int, fps: int, emitter: bool):
         self.pipeline = rs.pipeline()
         config = rs.config()
-        config.enable_stream(rs.stream.depth, width, height, rs.format.z16, fps)
-        config.enable_stream(rs.stream.infrared, 1, width, height, rs.format.y8, fps)
-        config.enable_stream(rs.stream.infrared, 2, width, height, rs.format.y8, fps)
+        config.enable_stream(rs.stream.depth, 848, 480, rs.format.z16, 10)
+        config.enable_stream(rs.stream.infrared, 1, 848, 480, rs.format.y8, 10)
+        config.enable_stream(rs.stream.infrared, 2, 848, 480, rs.format.y8, 10)
         profile = self.pipeline.start(config)
 
         device = profile.get_device()

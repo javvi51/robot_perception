@@ -16,6 +16,7 @@ import numpy as np
 import pyrealsense2 as rs
 import trimesh
 import viser
+import yaml
 
 UTILS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = UTILS_DIR.parent
@@ -40,6 +41,7 @@ from scene_filters import (
     FastFoundationStereo,
     align_depth_to_color,
     apply_table_filter,
+    camera_y_dist_to_tag,
     depth_to_point_cloud,
     detect_bin_walls,
     ffs_depth_from_stereo,
@@ -78,10 +80,10 @@ def capture_realsense_frame(
     pipeline, config = rs.pipeline(), rs.config()
     if serial:
         config.enable_device(serial)
-    config.enable_stream(rs.stream.color, width, height, rs.format.bgr8, fps)
+    config.enable_stream(rs.stream.color, 1280, 720, rs.format.bgr8, 15)
 
     if depth_source == "intel":
-        config.enable_stream(rs.stream.depth, width, height, rs.format.z16, fps)
+        config.enable_stream(rs.stream.depth, 848, 480, rs.format.z16, 10)
         temporal_filter = rs.temporal_filter()
         temporal_filter.set_option(rs.option.filter_smooth_alpha, 0.4)
         temporal_filter.set_option(rs.option.filter_smooth_delta, 20.0)
@@ -116,8 +118,8 @@ def capture_realsense_frame(
         finally:
             pipeline.stop()
     else:
-        config.enable_stream(rs.stream.infrared, 1, width, height, rs.format.y8, fps)
-        config.enable_stream(rs.stream.infrared, 2, width, height, rs.format.y8, fps)
+        config.enable_stream(rs.stream.infrared, 1, 848, 480, rs.format.y8, 10)
+        config.enable_stream(rs.stream.infrared, 2, 848, 480, rs.format.y8, 10)
 
         profile = pipeline.start(config)
         depth_sensor = profile.get_device().first_depth_sensor()
@@ -370,17 +372,22 @@ def generate_hose_grasps(
     max_roll_deg: float = 75.0,
     num_yaw_angles: int = 5,
     max_yaw_deg: float = 20.0,
+    include_symmetric: bool = True,
+    z_offset_m: float = 0.0,
 ) -> np.ndarray:
     """Generate parallel-gripper grasp poses at the hose center.
 
-    Sweeps roll angles around the hose centerline (Y) and, for each roll pose,
-    sweeps yaw angles around the grasp's local Z (approach) axis relative to
-    the center grasp point to tolerate centerline misalignment.
+    Sweeps roll angles around the hose centerline (Y), sweeps yaw angles around
+    each grasp's local Z (approach) axis relative to the center grasp point, and
+    (when ``include_symmetric=True``) pairs each pose with its 180-deg-around-Z
+    symmetric twin so both gripper/camera orientations are collision-checked and
+    available for robot IK.
 
     Each pose has:
-    - Origin at the hose center
+    - Origin at ``hose_center + z_offset_m * z_rot`` (negative ``z_offset_m`` pulls back along
+      the approach axis for a shallower bite; positive pushes deeper)
     - Z axis perpendicular to the centerline (approach direction, rotated by roll around Y)
-    - X/Y axes rotated by yaw around local Z (jaw closing / centerline directions)
+    - X/Y axes rotated by yaw (and optionally +180 deg) around local Z
 
     Returns:
         grasps: (K, 4, 4) float64 homogeneous grasp matrices ordered by
@@ -391,6 +398,7 @@ def generate_hose_grasps(
     y0 = base_pose[:3, 1]  # centerline tangent
     z0 = base_pose[:3, 2]  # base approach (into hose)
     origin = base_pose[:3, 3]
+    z_off = float(z_offset_m)
 
     if num_angles <= 1 or max_roll_deg <= 0.0:
         roll_angles_deg = [0.0]
@@ -404,13 +412,15 @@ def generate_hose_grasps(
         yaw_angles_deg = np.linspace(-max_yaw_deg, max_yaw_deg, num_yaw_angles).tolist()
         yaw_angles_deg.sort(key=lambda a: (abs(a), a))
 
-    grasps = np.empty((len(roll_angles_deg) * len(yaw_angles_deg), 4, 4), dtype=np.float64)
+    mult = 2 if include_symmetric else 1
+    grasps = np.empty((len(roll_angles_deg) * len(yaw_angles_deg) * mult, 4, 4), dtype=np.float64)
     idx = 0
     for roll_deg in roll_angles_deg:
         roll_rad = np.deg2rad(roll_deg)
         cr, sr = float(np.cos(roll_rad)), float(np.sin(roll_rad))
         z_rot = cr * z0 + sr * x0
         x_rot = -sr * z0 + cr * x0
+        grasp_origin = origin + z_off * z_rot
 
         for yaw_deg in yaw_angles_deg:
             yaw_rad = np.deg2rad(yaw_deg)
@@ -422,9 +432,18 @@ def generate_hose_grasps(
             T[:3, 0] = x_final
             T[:3, 1] = y_final
             T[:3, 2] = z_rot
-            T[:3, 3] = origin
+            T[:3, 3] = grasp_origin
             grasps[idx] = T
             idx += 1
+
+            if include_symmetric:
+                T_sym = np.eye(4, dtype=np.float64)
+                T_sym[:3, 0] = -x_final
+                T_sym[:3, 1] = -y_final
+                T_sym[:3, 2] = z_rot
+                T_sym[:3, 3] = grasp_origin
+                grasps[idx] = T_sym
+                idx += 1
 
     return grasps
 
@@ -571,6 +590,46 @@ def filter_hose_candidates(
     return kept
 
 
+def sort_hoses_by_center(hoses: list, bin_geometry: dict | None = None, camera_to_planner: np.ndarray | None = None) -> list:
+    """Sort hose candidates with the most centered hose first.
+
+    - When ``bin_geometry`` provides synthetic bin vertices (bin mode), ranks by
+      2D horizontal distance to the bin center (perpendicular to bin Z-up), with
+      height/camera-Z as a tie-breaker.
+    - Otherwise (table mode), ranks by 2D radial distance to the camera optical axis.
+    """
+    if len(hoses) <= 1:
+        return list(hoses)
+
+    if isinstance(bin_geometry, dict) and "vertices_camera" in bin_geometry:
+        vertices = np.asarray(bin_geometry["vertices_camera"], dtype=np.float64)
+        if camera_to_planner is not None:
+            R = np.asarray(camera_to_planner[:3, :3], dtype=np.float64)
+            t = np.asarray(camera_to_planner[:3, 3], dtype=np.float64)
+            bin_pts = (vertices[:8] @ R.T) + t
+            center_xy = bin_pts[:, :2].mean(axis=0)
+
+            def _key(item):
+                pos_p = R @ np.asarray(item["pose_camera"][:3, 3], dtype=np.float64) + t
+                return (float(np.linalg.norm(pos_p[:2] - center_xy)), float(item["pose_camera"][2, 3]))
+        else:
+            center_cam = vertices[:8].mean(axis=0)
+            z_axis = np.asarray(bin_geometry.get("z_axis_camera", [0.0, 0.0, 1.0]), dtype=np.float64)
+            z_norm = float(np.linalg.norm(z_axis))
+            z_axis = z_axis / z_norm if z_norm > 1e-8 else np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+            def _key(item):
+                delta = np.asarray(item["pose_camera"][:3, 3], dtype=np.float64) - center_cam
+                delta_xy = delta - float(np.dot(delta, z_axis)) * z_axis
+                return (float(np.linalg.norm(delta_xy)), float(item["pose_camera"][2, 3]))
+    else:
+        def _key(item):
+            pos = np.asarray(item["pose_camera"][:3, 3], dtype=np.float64)
+            return (float(np.hypot(pos[0], pos[1])), float(pos[2]))
+
+    return sorted(hoses, key=_key)
+
+
 # endregion
 
 
@@ -642,7 +701,7 @@ def run_sequential_hose_collision_check(
     max_scene_points: int = DEFAULT_MAX_SCENE_POINTS,
     max_approach_angle_deg: float = DEFAULT_MAX_APPROACH_ANGLE_DEG,
 ):
-    """Run GraspGenX collision detection sequentially per hose center (closest to camera first)
+    """Run GraspGenX collision detection sequentially per hose center (most centered first)
     and stop at the first hose with a collision-free grasp.
 
     Surviving grasps are ranked with the most vertical top-down grasp first
@@ -821,6 +880,7 @@ def run(args):
                 max_roll_deg=args.max_grasp_roll_deg,
                 num_yaw_angles=args.num_grasp_yaws,
                 max_yaw_deg=args.max_grasp_yaw_deg,
+                z_offset_m=args.grasp_z_offset,
             )
             hoses.append(pose_info)
 
@@ -830,16 +890,17 @@ def run(args):
         bin_wall_margin_m=args.bin_wall_margin,
         min_hose_length_m=args.min_hose_length,
     )
-    hoses.sort(key=lambda item: float(item["pose_camera"][2, 3]))
-    total_grasps = sum(len(h["grasps"]) for h in hoses)
-    print(f"Segmented {len(hoses)} hose(s), generated {total_grasps} candidate grasp(s).")
-
-    # 3b. Run GraspGenX collision detection sequentially per hose center (stop at first valid)
     scene_geometry = bin_geometry if args.scene_mode == "bin" else table_plane
     if scene_geometry is not None:
         camera_to_planner = camera_to_planner_transform(args.scene_mode, scene_geometry)
     else:
         camera_to_planner = np.diag([1.0, -1.0, -1.0, 1.0])
+
+    hoses = sort_hoses_by_center(hoses, bin_geometry=bin_geometry, camera_to_planner=camera_to_planner)
+    total_grasps = sum(len(h["grasps"]) for h in hoses)
+    print(f"Segmented {len(hoses)} hose(s), generated {total_grasps} candidate grasp(s).")
+
+    # 3b. Run GraspGenX collision detection sequentially per hose center (most centered first, stop at first valid)
 
     bin_collision_points = (
         sample_bin_collision_points(bin_geometry, camera_to_planner, args.num_bin_points)
@@ -858,6 +919,20 @@ def run(args):
         max_scene_points=args.max_scene_points,
         max_approach_angle_deg=args.max_approach_angle_deg,
     )
+
+    if selected_rank is not None and isinstance(bin_geometry, dict) and bin_geometry.get("tag_pose_camera") is not None:
+        extrinsics_path = getattr(args, "extrinsics", None)
+        if extrinsics_path is not None and Path(extrinsics_path).exists():
+            with Path(extrinsics_path).open("r", encoding="utf-8") as handle:
+                camera_to_tcp = np.asarray(yaml.safe_load(handle)["camera_to_tcp"]["T"], dtype=np.float64)
+            valid_grasps_cam = hoses[selected_rank]["valid_grasps"]
+            if len(valid_grasps_cam) > 1:
+                y_dists = camera_y_dist_to_tag(valid_grasps_cam, camera_to_tcp, bin_geometry["tag_pose_camera"])
+                approach_z = np.einsum("j,kj->k", camera_to_planner[2, :3], valid_grasps_cam[:, :3, 2])
+                order = np.lexsort((y_dists, np.round(approach_z, 5)))
+                hoses[selected_rank]["valid_grasps"] = valid_grasps_cam[order]
+                if "valid_grasps_base" in hoses[selected_rank]:
+                    hoses[selected_rank]["valid_grasps_base"] = hoses[selected_rank]["valid_grasps_base"][order]
 
     # 4. Visualize scene, hoses, centerlines, and grasps in viser
     server = viser.ViserServer(port=args.viser_port)
@@ -1086,6 +1161,12 @@ def parse_args():
         help="Max yaw rotation angle (deg) around each grasp's local Z axis relative to the hose center.",
     )
     parser.add_argument(
+        "--grasp-z-offset",
+        type=float,
+        default=-0.015,
+        help="Offset (m) along each grasp's local +Z approach axis (negative pulls back for a shallower bite).",
+    )
+    parser.add_argument(
         "--gripper-name",
         default="robotiq_hande_ext",
         help="Gripper asset name for GraspGenX collision checking.",
@@ -1095,6 +1176,12 @@ def parse_args():
         type=Path,
         default=REPO_ROOT / "assets",
         help="Assets root directory.",
+    )
+    parser.add_argument(
+        "--extrinsics",
+        type=Path,
+        default=Path(__file__).resolve().parent / "calibrated_extrinsics.yaml",
+        help="YAML containing camera-to-TCP extrinsics for AprilTag Y-proximity symmetric tie-breaking.",
     )
     parser.add_argument(
         "--collision-threshold",

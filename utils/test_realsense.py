@@ -31,7 +31,7 @@ def display_realsense_images():
     device_product_line = str(device.get_info(rs.camera_info.product_line))
     
     # Configure depth and color streams
-    config.enable_stream(rs.stream.depth, 1280, 720, rs.format.z16, 15)
+    config.enable_stream(rs.stream.depth, 848, 480, rs.format.z16, 10)
     config.enable_stream(rs.stream.color, 1280, 720, rs.format.bgr8, 15)
     
     # Start streaming

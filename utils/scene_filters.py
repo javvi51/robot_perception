@@ -348,16 +348,36 @@ def detect_bin_latch_pose(color_image, intrinsics, part_name=None):
     latch_pose_camera[:3, :3] = np.column_stack((x_axis, y_axis, z_axis))
     latch_pose_camera[:3, 3] = latch_position_cam
 
-    # Reconstruct synthetic 3D bin mesh anchored at the front-top rim latching point
+    # Reconstruct synthetic 3D bin mesh anchored at side_tag_position in bin local coordinates.
+    # Side AprilTag local frame: origin at tag center, +X right, +Y up along wall, +Z outward normal toward camera.
+    # Bin local frame: origin at top-right rim corner (0,0,0), +X into bin (0..length), +Y left (0..width), +Z up (-height..0).
+    # Because the X=0 front wall tapers inward toward the floor by taper_angle (t1):
+    #   +X_tag in bin = (0, -1, 0)
+    #   +Y_tag in bin = (-sin(t1), 0, +cos(t1))   (tilts outward as z increases toward rim)
+    #   +Z_tag in bin = (-cos(t1), 0, -sin(t1))   (outward normal tilts slightly downward)
+    # Inverting R_tag_in_bin gives R_bin_cam = R_tag @ R_tag_in_bin.T (det = +1).
     dims = bin_cfg.get("dimensions", {})
     params = bin_cfg.get("parameters", {})
     vertices_local, faces = generate_bin_mesh(**dims, **params)
-    length = float(dims.get("length", 0.40))
     width = float(dims.get("width", 0.30))
-    latch_anchor_local = np.array([length, width / 2.0, 0.0], dtype=np.float64)
-    # Bin axes in camera frame: +X_bin = +Z_tag (front wall normal), +Y_bin = +X_tag (right), +Z_bin = +Y_tag (up)
-    R_bin_cam = np.column_stack((R_tag[:, 2], R_tag[:, 0], R_tag[:, 1]))
-    vertices_camera = (R_bin_cam @ (vertices_local - latch_anchor_local).T).T + latch_position_cam.reshape(1, 3)
+    taper_rad = np.radians(float(params.get("taper_angle", 0.0)))
+    ct, st = float(np.cos(taper_rad)), float(np.sin(taper_rad))
+    R_tag_in_bin = np.array(
+        [
+            [0.0, -st, -ct],
+            [-1.0, 0.0, 0.0],
+            [0.0, ct, -st],
+        ],
+        dtype=np.float64,
+    )
+    R_bin_cam = R_tag @ R_tag_in_bin.T
+
+    if bin_cfg.get("side_tag_position") is not None:
+        side_tag_local = np.asarray(bin_cfg["side_tag_position"], dtype=np.float64).reshape(3)
+    else:
+        side_tag_local = np.array([0.0, width / 2.0, -float(offset_in_tag[1])], dtype=np.float64)
+
+    vertices_camera = (R_bin_cam @ (vertices_local - side_tag_local).T).T + t_tag.reshape(1, 3)
     bin_mask = _project_bin_mesh_mask(color.shape[:2], K, dist, vertices_camera, faces)
 
     return {
@@ -522,6 +542,112 @@ def cluster_object_masks(masks, confidences, iou_threshold=0.5,
     return list(clusters.values()), list(cluster_confidences.values())
 
 
+def _point_to_triangle_distances_3d(points, tri):
+    """Exact Euclidean distance from (N, 3) points to a single 3D triangle (3, 3)."""
+    a, b, c = tri[0], tri[1], tri[2]
+    ab = b - a
+    ac = c - a
+    ap = points - a
+
+    d1 = ap @ ab
+    d2 = ap @ ac
+    bp = points - b
+    d3 = bp @ ab
+    d4 = bp @ ac
+    cp = points - c
+    d5 = cp @ ab
+    d6 = cp @ ac
+
+    closest = np.empty_like(points)
+    assigned = np.zeros(len(points), dtype=bool)
+
+    m = (d1 <= 0.0) & (d2 <= 0.0)
+    closest[m] = a
+    assigned |= m
+
+    m = (~assigned) & (d3 >= 0.0) & (d4 <= d3)
+    closest[m] = b
+    assigned |= m
+
+    vc = d1 * d4 - d3 * d2
+    m = (~assigned) & (vc <= 0.0) & (d1 >= 0.0) & (d3 <= 0.0)
+    if np.any(m):
+        v = d1[m] / np.maximum(d1[m] - d3[m], 1e-12)
+        closest[m] = a + v[:, None] * ab
+        assigned |= m
+
+    m = (~assigned) & (d6 >= 0.0) & (d5 <= d6)
+    closest[m] = c
+    assigned |= m
+
+    vb = d5 * d2 - d1 * d6
+    m = (~assigned) & (vb <= 0.0) & (d2 >= 0.0) & (d6 <= 0.0)
+    if np.any(m):
+        w = d2[m] / np.maximum(d2[m] - d6[m], 1e-12)
+        closest[m] = a + w[:, None] * ac
+        assigned |= m
+
+    va = d3 * d6 - d5 * d4
+    m = (~assigned) & (va <= 0.0) & ((d4 - d3) >= 0.0) & ((d5 - d6) >= 0.0)
+    if np.any(m):
+        w = (d4[m] - d3[m]) / np.maximum((d4[m] - d3[m]) + (d5[m] - d6[m]), 1e-12)
+        closest[m] = b + w[:, None] * (c - b)
+        assigned |= m
+
+    m = ~assigned
+    if np.any(m):
+        denom = np.maximum(va[m] + vb[m] + vc[m], 1e-12)
+        v = vb[m] / denom
+        w = vc[m] / denom
+        closest[m] = a + v[:, None] * ab + w[:, None] * ac
+
+    return np.linalg.norm(points - closest, axis=1)
+
+
+def _extract_bin_wall_triangles(bin_pts_planner, scene_geometry):
+    """Return side-wall triangles (M, 3, 3) and outward unit normals (M, 3) in planner coordinates."""
+    if len(bin_pts_planner) < 8:
+        return np.empty((0, 3, 3), dtype=np.float64), np.empty((0, 3), dtype=np.float64)
+
+    raw_faces = scene_geometry.get("faces")
+    if raw_faces is not None and len(raw_faces) > 0:
+        faces = np.asarray(raw_faces, dtype=np.int64)
+        # Exclude floor triangles (whose vertices are all among floor indices 4..7)
+        wall_faces = [f for f in faces if not all(int(v) in (4, 5, 6, 7) for v in f)]
+    else:
+        wall_faces = [
+            [0, 1, 5], [0, 5, 4],
+            [1, 2, 6], [1, 6, 5],
+            [2, 3, 7], [2, 7, 6],
+            [3, 0, 4], [3, 4, 7],
+        ]
+
+    if not wall_faces:
+        return np.empty((0, 3, 3), dtype=np.float64), np.empty((0, 3), dtype=np.float64)
+
+    bin_center = bin_pts_planner[:8].mean(axis=0)
+    tris, normals = [], []
+    for f in wall_faces:
+        tri = bin_pts_planner[np.asarray(f, dtype=np.int64)]
+        n = np.cross(tri[1] - tri[0], tri[2] - tri[0])
+        n_norm = float(np.linalg.norm(n))
+        if n_norm < 1e-9:
+            continue
+        n /= n_norm
+        # Only keep side-wall triangles (skip horizontal floor/rim triangles)
+        if abs(float(n[2])) >= 0.7:
+            continue
+        # Orient normal outward (away from bin interior center)
+        if np.dot(n, tri.mean(axis=0) - bin_center) < 0.0:
+            n = -n
+        tris.append(tri)
+        normals.append(n)
+
+    if not tris:
+        return np.empty((0, 3, 3), dtype=np.float64), np.empty((0, 3), dtype=np.float64)
+    return np.asarray(tris, dtype=np.float64), np.asarray(normals, dtype=np.float64)
+
+
 def filter_bin_background_objects(
     object_pcs,
     object_scores,
@@ -535,8 +661,10 @@ def filter_bin_background_objects(
     max_floor_thickness_m=0.015,
     min_floor_mask_coverage=0.20,
     rim_margin_m=0.03,
+    wall_proximity_m=0.01,
+    min_wall_point_ratio=0.70,
 ):
-    """Discard segmented objects that belong to the bin floor/rim/background rather than a graspable part."""
+    """Discard segmented objects that belong to the bin floor/rim/walls rather than a graspable part."""
     if not object_pcs or not isinstance(scene_geometry, dict) or "vertices_camera" not in scene_geometry:
         return object_pcs, object_scores, object_masks
 
@@ -559,6 +687,7 @@ def filter_bin_background_objects(
     bin_width = float(np.linalg.norm(y_vec))
     x_dir = x_vec / max(bin_length, 1e-8)
     y_dir = y_vec / max(bin_width, 1e-8)
+    wall_tris, wall_normals = _extract_bin_wall_triangles(bin_pts_planner, scene_geometry)
 
     kept_pcs, kept_scores, kept_masks = [], [], []
     for idx, (pc, score, mask) in enumerate(zip(object_pcs, object_scores, object_masks)):
@@ -597,6 +726,24 @@ def filter_bin_background_objects(
                 f"(median_z={z_median:.3f}m >= tag_z - {rim_margin_m:.3f}m = {rim_z - float(rim_margin_m):.3f}m)."
             )
             continue
+
+        # Discard partial bin-wall segments whose points lie within wall_proximity_m of (or outside) the synthetic bin walls
+        if wall_proximity_m is not None and wall_proximity_m > 0.0 and len(wall_tris) > 0 and len(obj_pts) > 0:
+            stride = max(1, len(obj_pts) // 2048)
+            sample_pts = obj_pts[::stride]
+            min_wall_dist = np.full(len(sample_pts), np.inf, dtype=np.float64)
+            outside_wall = np.zeros(len(sample_pts), dtype=bool)
+            for tri, normal in zip(wall_tris, wall_normals):
+                d_tri = _point_to_triangle_distances_3d(sample_pts, tri)
+                min_wall_dist = np.minimum(min_wall_dist, d_tri)
+                outside_wall |= ((sample_pts - tri[0]) @ normal) > 0.0
+            wall_ratio = float(np.mean((min_wall_dist <= float(wall_proximity_m)) | outside_wall))
+            if wall_ratio >= float(min_wall_point_ratio):
+                print(
+                    f"Discarding segmented object {idx}: bin-wall proximity "
+                    f"({100.0 * wall_ratio:.1f}% of points within {wall_proximity_m * 100.0:.1f}cm of/outside bin walls)."
+                )
+                continue
 
         # Discard flat patches lying on the bin floor plane (z ≈ 0 in planner frame)
         z_spread = float(np.percentile(z_vals, 90.0) - np.percentile(z_vals, 10.0))
@@ -675,6 +822,109 @@ def project_unsegmented_to_bin_floor(
 
     depth_out[rows[valid], cols[valid]] = (z_floor[valid] / float(depth_scale)).astype(depth_out.dtype)
     return depth_out
+
+
+def lift_grounded_object_points(
+    filtered_depth,
+    object_pcs,
+    object_masks,
+    scene_geometry,
+    intrinsics,
+    depth_scale=1.0,
+    ground_threshold_m=0.01,
+    fallback_threshold_m=0.015,
+):
+    """Lift segmented object pixels that sit at/below bin-floor level up to the object's average depth.
+
+    Fast-FoundationStereo can bleed bin-floor depth into segmented parts, creating points at
+    ground level that cause grasp collisions with the synthetic bin floor.
+    - If the entire segmented object lies at or below ``fallback_threshold_m`` (default 0.025 m)
+      above the synthetic bin floor, the entire object is lifted upward by ``fallback_threshold_m``
+      along the bin-floor normal.
+    - Otherwise, any valid mask pixel within ``ground_threshold_m`` of (or below) the synthetic
+      bin floor is lifted to the mean depth of that object's elevated pixels.
+
+    Returns:
+        (lifted_depth, lifted_object_pcs)
+    """
+    depth_out = np.asarray(filtered_depth).copy()
+    lifted_pcs = list(object_pcs)
+    if (
+        not object_pcs
+        or not object_masks
+        or not isinstance(scene_geometry, dict)
+        or not {"vertices_camera", "z_axis_camera"}.issubset(scene_geometry)
+    ):
+        return depth_out, lifted_pcs
+
+    vertices = np.asarray(scene_geometry["vertices_camera"], dtype=np.float64)
+    if vertices.ndim != 2 or len(vertices) < 8:
+        return depth_out, lifted_pcs
+
+    floor_origin = vertices[4:8].mean(axis=0)
+    floor_normal = np.asarray(scene_geometry["z_axis_camera"], dtype=np.float64)
+    n_norm = np.linalg.norm(floor_normal)
+    if n_norm < 1e-8 or not np.isfinite(floor_origin).all() or not np.isfinite(floor_normal).all():
+        return depth_out, lifted_pcs
+    floor_normal = floor_normal / n_norm
+    if np.dot(floor_normal, vertices[:4].mean(axis=0) - floor_origin) < 0:
+        floor_normal = -floor_normal
+
+    scale = float(depth_scale)
+    thresh = float(ground_threshold_m)
+    fallback_thresh = float(fallback_threshold_m)
+    for idx, mask in enumerate(object_masks):
+        obj_valid = np.asarray(mask, dtype=bool) & np.isfinite(depth_out) & (depth_out > 0)
+        rows, cols = np.nonzero(obj_valid)
+        if len(rows) == 0:
+            continue
+
+        rays = np.column_stack(
+            (
+                (cols.astype(np.float64) - intrinsics.ppx) / intrinsics.fx,
+                (rows.astype(np.float64) - intrinsics.ppy) / intrinsics.fy,
+                np.ones(len(rows), dtype=np.float64),
+            )
+        )
+        z_curr = depth_out[rows, cols].astype(np.float64) * scale
+        pts_curr = rays * z_curr[:, None]
+        height_above_floor = (pts_curr - floor_origin) @ floor_normal
+
+        # Fallback: if the entire object sits <= fallback_threshold_m above the floor, lift all its points by fallback_threshold_m
+        if fallback_thresh > 0.0 and np.all(height_above_floor <= fallback_thresh):
+            denom = rays @ floor_normal
+            valid_ray = np.abs(denom) > 1e-6
+            z_new = z_curr.copy()
+            z_new[valid_ray] = np.maximum(1e-4, z_curr[valid_ray] + fallback_thresh / denom[valid_ray])
+            depth_out[rows[valid_ray], cols[valid_ray]] = (z_new[valid_ray] / scale).astype(depth_out.dtype)
+            lifted_pcs[idx] = (rays * z_new[:, None]).astype(np.float32)
+            continue
+
+        grounded = height_above_floor <= thresh
+        elevated = ~grounded
+        if not np.any(grounded) or not np.any(elevated):
+            continue
+
+        target_z = float(z_curr[elevated].mean())
+        z_new = z_curr.copy()
+        z_new[grounded] = target_z
+
+        depth_out[rows[grounded], cols[grounded]] = depth_out.dtype.type(target_z / scale)
+        lifted_pcs[idx] = (rays * z_new[:, None]).astype(np.float32)
+
+    return depth_out, lifted_pcs
+
+def camera_y_dist_to_tag(grasps_cam, camera_to_tcp, tag_pose_camera):
+    """Return |y| distance (m) in the AprilTag local frame from each grasp's mounted camera position to the AprilTag."""
+    grasps = np.asarray(grasps_cam, dtype=np.float64)
+    cam_in_tcp = np.asarray(camera_to_tcp, dtype=np.float64)[:3, 3]
+    tag_pose = np.asarray(tag_pose_camera, dtype=np.float64)
+    R_tag = tag_pose[:3, :3]
+    t_tag = tag_pose[:3, 3]
+    cam_pos = np.einsum("kij,j->ki", grasps[:, :3, :3], cam_in_tcp) + grasps[:, :3, 3]
+    y_in_tag = (cam_pos - t_tag[None, :]) @ R_tag[:, 1]
+    return np.abs(y_in_tag)
+
 
 # endregion
 

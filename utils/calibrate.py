@@ -157,7 +157,7 @@ def get_realsense_intrinsics(width: int, height: int, fps: int) -> Tuple[np.ndar
 
     pipeline = rs.pipeline()
     config = rs.config()
-    config.enable_stream(rs.stream.color, width, height, rs.format.bgr8, fps)
+    config.enable_stream(rs.stream.color, 1280, 720, rs.format.bgr8, 15)
     pipeline.start(config)
 
     for _ in range(10):

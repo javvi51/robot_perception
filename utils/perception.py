@@ -54,14 +54,27 @@ from utils.get_hose_pose import (
     generate_hose_grasps,
     run_sequential_hose_collision_check,
     segment_hoses_from_depth,
+    sort_hoses_by_center,
+)
+from utils.hose_collision import (
+    DEFAULT_MAX_HELD_POINTS as DEFAULT_HOSE_MAX_HELD_POINTS,
+    DEFAULT_TAG_ID as DEFAULT_HOSE_TAG_ID,
+    DEFAULT_TAG_SIZE_M as DEFAULT_HOSE_TAG_SIZE_M,
+    _fill_splat_holes,
+    draw_cuboid_3d,
+    find_target_tag,
+    generate_hose_cuboids,
+    segment_held_object,
 )
 from utils.scene_filters import (
     FastFoundationStereo,
     align_depth_to_color,
+    camera_y_dist_to_tag,
     detect_bin_latch_pose,
     ffs_depth_from_stereo,
     filter_bin_background_objects,
     inset_bin_roi_mask,
+    lift_grounded_object_points,
     project_unsegmented_to_bin_floor,
 )
 
@@ -73,6 +86,18 @@ DEFAULT_EXTRINSICS = Path(__file__).resolve().parent / "calibrated_extrinsics.ya
 DUMMY_WIDTH = 640
 DUMMY_HEIGHT = 480
 DUMMY_BASELINE_M = 0.05
+
+# Fixed transform from blade AprilTag frame to robot TCP frame (t = [0, 0, 0],
+# AprilTag +Z -> TCP +X, AprilTag +X -> TCP -Y, AprilTag +Y -> TCP -Z; det = +1).
+HOSE_TAG_TO_TCP = np.array(
+    [
+        [0.0, 0.0, 1.0, 0.0],
+        [-1.0, 0.0, 0.0, 0.0],
+        [0.0, -1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ],
+    dtype=np.float64,
+)
 
 
 def load_camera_to_tcp(extrinsics_path):
@@ -90,7 +115,12 @@ def matrix_to_xyzrxryrz(pose_matrix):
 
 
 def compute_bin_center_pose_tcp(scene_geometry, camera_to_tcp):
-    """Return the bin bottom-plane center pose (4x4 matrix and xyzrxryrz) in the TCP frame."""
+    """Return the bin center pose (4x4 matrix and xyzrxryrz) in the TCP frame."""
+    if isinstance(scene_geometry, dict) and scene_geometry.get("bin_center_pose_camera") is not None:
+        bin_pose_camera = np.asarray(scene_geometry["bin_center_pose_camera"], dtype=np.float64)
+        bin_pose_tcp = camera_to_tcp @ bin_pose_camera
+        return bin_pose_tcp, matrix_to_xyzrxryrz(bin_pose_tcp)
+
     vertices = np.asarray(scene_geometry["vertices_camera"], dtype=np.float64)
     bottom_center_cam = vertices[4:8].mean(axis=0)
 
@@ -276,6 +306,12 @@ class PerceptionService:
         self._rs_align = None
         self._rs_temporal_filter = None
         self._rs_hole_filling_filter = None
+        self._hose_cam_pipeline = None
+        self._hose_cam_intrinsics = None
+        self._hose_cam_depth_scale = None
+        self._hose_cam_align = None
+        self._hose_cam_temporal_filter = None
+        self._hose_cam_hole_filling_filter = None
         self._bin_picking_cache = None
 
     def init_visualizer(self):
@@ -454,27 +490,24 @@ class PerceptionService:
         self.close_camera()
 
         pipeline = rs.pipeline()
-        profile = None
-        last_exc = None
         serial = getattr(self.args, "serial", "233522074894")
-        for fps in (30, 15):
-            config = rs.config()
-            if serial:
-                config.enable_device(serial)
-            config.enable_stream(rs.stream.color, 1280, 720, rs.format.bgr8, fps)
-            if depth_source == "intel":
-                config.enable_stream(rs.stream.depth, 1280, 720, rs.format.z16, fps)
-            else:
-                config.enable_stream(rs.stream.infrared, 1, 1280, 720, rs.format.y8, fps)
-                config.enable_stream(rs.stream.infrared, 2, 1280, 720, rs.format.y8, fps)
-            try:
-                profile = pipeline.start(config)
-                print(f"[Perception] Persistent RealSense stream started ({depth_source}, 1280x720 @ {fps} fps)", flush=True)
-                break
-            except RuntimeError as exc:
-                last_exc = exc
-        if profile is None:
-            raise RuntimeError(f"Failed to start RealSense pipeline: {last_exc}")
+        config = rs.config()
+        if serial:
+            config.enable_device(serial)
+        config.enable_stream(rs.stream.color, 1280, 720, rs.format.bgr8, 15)
+        if depth_source == "intel":
+            config.enable_stream(rs.stream.depth, 848, 480, rs.format.z16, 10)
+        else:
+            config.enable_stream(rs.stream.infrared, 1, 848, 480, rs.format.y8, 10)
+            config.enable_stream(rs.stream.infrared, 2, 848, 480, rs.format.y8, 10)
+        try:
+            profile = pipeline.start(config)
+            print(
+                f"[Perception] Persistent RealSense stream started ({depth_source}, color 1280x720@15, depth/ir 848x480@10)",
+                flush=True,
+            )
+        except RuntimeError as exc:
+            raise RuntimeError(f"Failed to start RealSense pipeline: {exc}") from exc
 
         depth_sensor = profile.get_device().first_depth_sensor()
         if depth_sensor.supports(rs.option.emitter_enabled):
@@ -525,7 +558,7 @@ class PerceptionService:
         return frames
 
     def close_camera(self):
-        """Stop the persistent RealSense pipeline if currently running."""
+        """Stop all persistent RealSense pipelines if currently running."""
         if self._rs_pipeline is not None:
             try:
                 self._rs_pipeline.stop()
@@ -533,6 +566,205 @@ class PerceptionService:
                 pass
             self._rs_pipeline = None
             self._rs_depth_source = None
+        if self._hose_cam_pipeline is not None:
+            try:
+                self._hose_cam_pipeline.stop()
+            except Exception:
+                pass
+            self._hose_cam_pipeline = None
+            self._hose_cam_intrinsics = None
+            self._hose_cam_depth_scale = None
+
+    def _ensure_hose_camera_started(self):
+        """Start and warm up the secondary RealSense camera used for post-pick hose cuboid segmentation."""
+        if self._hose_cam_pipeline is not None:
+            return
+        serial = getattr(self.args, "hose_camera_serial", "337322073853")
+        pipeline = rs.pipeline()
+        profile = None
+        last_exc = None
+        # Prefer 1920x1080 RGB for reliable small-AprilTag detection + 848x480 stereo IR for dense FFS depth
+        for cw, ch, color_fps, ir_fps in (
+            (1920, 1080, 15, 15),
+            (1920, 1080, 8, 10),
+            (1920, 1080, 8, 6),
+            (1280, 720, 15, 15),
+            (1280, 720, 15, 10),
+        ):
+            config = rs.config()
+            if serial:
+                config.enable_device(serial)
+            config.enable_stream(rs.stream.color, cw, ch, rs.format.bgr8, color_fps)
+            config.enable_stream(rs.stream.infrared, 1, 848, 480, rs.format.y8, ir_fps)
+            config.enable_stream(rs.stream.infrared, 2, 848, 480, rs.format.y8, ir_fps)
+            try:
+                profile = pipeline.start(config)
+                print(
+                    f"[Perception] Hose inspection RealSense started (serial={serial}, "
+                    f"color {cw}x{ch}@{color_fps}fps, stereo IR 848x480@{ir_fps}fps)",
+                    flush=True,
+                )
+                break
+            except RuntimeError as exc:
+                last_exc = exc
+        if profile is None:
+            raise RuntimeError(f"Failed to start hose inspection RealSense {serial}: {last_exc}")
+
+        depth_sensor = profile.get_device().first_depth_sensor()
+        if depth_sensor.supports(rs.option.emitter_enabled):
+            depth_sensor.set_option(rs.option.emitter_enabled, 1.0 if getattr(self.args, "emitter", True) else 0.0)
+
+        color_profile = profile.get_stream(rs.stream.color).as_video_stream_profile()
+        ir1_profile = profile.get_stream(rs.stream.infrared, 1).as_video_stream_profile()
+        ir2_profile = profile.get_stream(rs.stream.infrared, 2).as_video_stream_profile()
+        self._hose_cam_intrinsics = color_profile.get_intrinsics()
+        self._hose_cam_ir_intrinsics = ir1_profile.get_intrinsics()
+        self._hose_cam_ir_to_color_extr = ir1_profile.get_extrinsics_to(color_profile)
+        self._hose_cam_color_to_ir_extr = color_profile.get_extrinsics_to(ir1_profile)
+        self._hose_cam_baseline_m = abs(ir1_profile.get_extrinsics_to(ir2_profile).translation[0])
+        self._hose_cam_pipeline = pipeline
+
+        for _ in range(30):
+            pipeline.wait_for_frames()
+
+    def capture_hose_camera_frame_with_tag(self, tag_id, tag_size_m, timeout_s=10.0):
+        """Wait at full camera FPS for the blade AprilTag on 1920x1080 RGB, then run FFS on native 848x480 IR depth.
+
+        Does NOT align/splat depth to RGB: transforms the detected AprilTag pose from the color
+        camera frame into the IR1 frame and returns native dense IR depth + IR intrinsics.
+        """
+        if self.ffs_model is None:
+            self.load_models()
+        self._ensure_hose_camera_started()
+        while self._hose_cam_pipeline.poll_for_frames():
+            pass
+
+        color_intr = self._hose_cam_intrinsics
+        K_color = np.array(
+            [[color_intr.fx, 0.0, color_intr.ppx], [0.0, color_intr.fy, color_intr.ppy], [0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+        coeffs = getattr(color_intr, "coeffs", None)
+        dist_color = np.asarray(coeffs, dtype=np.float64).reshape(-1) if coeffs is not None else np.zeros(5, dtype=np.float64)
+
+        deadline = time.perf_counter() + float(timeout_s)
+        attempts = 0
+        last_color = None
+        last_vis_push = 0.0
+        left_ir = right_ir = tag_color = None
+        while True:
+            frames = self._hose_cam_pipeline.wait_for_frames()
+            c_frame = frames.get_color_frame()
+            ir1_frame = frames.get_infrared_frame(1)
+            ir2_frame = frames.get_infrared_frame(2)
+            if not c_frame or not ir1_frame or not ir2_frame:
+                continue
+            attempts += 1
+            color_candidate = np.asanyarray(c_frame.get_data()).copy()
+            last_color = color_candidate
+            tag_color = find_target_tag(color_candidate, K_color, dist_color, tag_id=tag_id, tag_size_m=tag_size_m)
+            if tag_color is not None:
+                left_ir = np.asanyarray(ir1_frame.get_data()).copy()
+                right_ir = np.asanyarray(ir2_frame.get_data()).copy()
+                break
+            now = time.perf_counter()
+            if self.vis is not None and (now - last_vis_push) >= 0.5:
+                last_vis_push = now
+                preview = color_candidate.copy()
+                cv2.putText(
+                    preview,
+                    f"Searching for AprilTag ID {tag_id} (frame {attempts})...",
+                    (12, 36),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    1.0,
+                    (0, 165, 255),
+                    2,
+                )
+                h, w = preview.shape[:2]
+                if w > 640:
+                    preview = cv2.resize(preview, (640, int(round(h * 640.0 / w))), interpolation=cv2.INTER_AREA)
+                self._update_seg_image(cv2.cvtColor(preview, cv2.COLOR_BGR2RGB))
+            if now >= deadline:
+                if self.vis is not None and last_color is not None:
+                    preview = last_color.copy()
+                    cv2.putText(
+                        preview,
+                        f"AprilTag ID {tag_id} NOT DETECTED ({attempts} frames)",
+                        (12, 36),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        1.0,
+                        (0, 0, 255),
+                        2,
+                    )
+                    h, w = preview.shape[:2]
+                    if w > 640:
+                        preview = cv2.resize(preview, (640, int(round(h * 640.0 / w))), interpolation=cv2.INTER_AREA)
+                    self._update_seg_image(cv2.cvtColor(preview, cv2.COLOR_BGR2RGB))
+                raise RuntimeError(
+                    f"AprilTag 36h11 ID {tag_id} was not detected within {timeout_s:.1f}s ({attempts} frame(s))."
+                )
+
+        # Native dense 848x480 stereo depth in IR1 frame (no RGB alignment / no splat holes)
+        ir_intr = self._hose_cam_ir_intrinsics
+        ir_depth = ffs_depth_from_stereo(
+            self.ffs_model, left_ir, right_ir, ir_intr, self._hose_cam_baseline_m
+        )
+
+        # Transform AprilTag pose from color frame -> IR1 frame and project tag corners into IR1 image
+        T_color_to_ir = np.eye(4, dtype=np.float64)
+        T_color_to_ir[:3, :3] = np.asarray(self._hose_cam_color_to_ir_extr.rotation, dtype=np.float64).reshape(3, 3)
+        T_color_to_ir[:3, 3] = np.asarray(self._hose_cam_color_to_ir_extr.translation, dtype=np.float64).reshape(3)
+        pose_ir = T_color_to_ir @ np.asarray(tag_color["pose_camera"], dtype=np.float64)
+        rvec_ir, _ = cv2.Rodrigues(pose_ir[:3, :3])
+        tvec_ir = pose_ir[:3, 3].reshape(3, 1)
+
+        half = float(tag_size_m) * 0.5
+        obj_pts = np.array(
+            [[-half, half, 0.0], [half, half, 0.0], [half, -half, 0.0], [-half, -half, 0.0]],
+            dtype=np.float64,
+        )
+        K_ir = np.array(
+            [[ir_intr.fx, 0.0, ir_intr.ppx], [0.0, ir_intr.fy, ir_intr.ppy], [0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+        ir_coeffs = getattr(ir_intr, "coeffs", None)
+        dist_ir = np.asarray(ir_coeffs, dtype=np.float64).reshape(-1) if ir_coeffs is not None else np.zeros(5, dtype=np.float64)
+        corners_ir, _ = cv2.projectPoints(obj_pts, rvec_ir, tvec_ir, K_ir, dist_ir)
+
+        tag_ir = {
+            **tag_color,
+            "rvec": rvec_ir,
+            "tvec": tvec_ir,
+            "corners": corners_ir.reshape(4, 2).astype(np.float32),
+            "pose_camera": pose_ir,
+        }
+        ir_bgr = cv2.cvtColor(left_ir, cv2.COLOR_GRAY2BGR)
+        return ir_bgr, ir_depth, ir_intr, tag_ir
+
+    def capture_hose_camera_frame(self):
+        """Capture color (1280x720) + Fast-FoundationStereo depth (m) from the secondary hose inspection camera."""
+        if self.ffs_model is None:
+            self.load_models()
+        self._ensure_hose_camera_started()
+        while self._hose_cam_pipeline.poll_for_frames():
+            pass
+        frames = self._hose_cam_pipeline.wait_for_frames()
+        c_frame = frames.get_color_frame()
+        ir1_frame = frames.get_infrared_frame(1)
+        ir2_frame = frames.get_infrared_frame(2)
+        if not c_frame or not ir1_frame or not ir2_frame:
+            raise RuntimeError("Hose inspection RealSense camera failed to return color + stereo IR frames.")
+        color_image = np.asanyarray(c_frame.get_data()).copy()
+        left_ir = np.asanyarray(ir1_frame.get_data()).copy()
+        right_ir = np.asanyarray(ir2_frame.get_data()).copy()
+        ir_depth = ffs_depth_from_stereo(
+            self.ffs_model, left_ir, right_ir, self._hose_cam_ir_intrinsics, self._hose_cam_baseline_m
+        )
+        depth_m = align_depth_to_color(
+            ir_depth, self._hose_cam_ir_intrinsics, self._hose_cam_intrinsics, self._hose_cam_ir_to_color_extr
+        )
+        depth_m = _fill_splat_holes(depth_m)
+        return color_image, depth_m, self._hose_cam_intrinsics
 
     def capture_stereo_frame(self):
         """Capture color + metric depth (m) from the persistent RealSense pipeline ('nvidia' or 'intel')."""
@@ -689,7 +921,14 @@ class PerceptionService:
             if len(grasps) > 0:
                 selected_object_idx = idx
                 selected_fastsam_score = float(object_scores[idx])
-                order = np.argsort(np.nan_to_num(scores, nan=-np.inf))[::-1]
+                neg_scores = -np.nan_to_num(scores, nan=-np.inf)
+                tag_pose_cam = scene_geometry.get("tag_pose_camera") if isinstance(scene_geometry, dict) else None
+                if tag_pose_cam is not None:
+                    # Override confidence ordering: prefer grasp whose mounted camera is closest to AprilTag Y=0
+                    y_dists = camera_y_dist_to_tag(grasps, self.camera_to_tcp, tag_pose_cam)
+                    order = np.lexsort((neg_scores, y_dists))
+                else:
+                    order = np.argsort(neg_scores, kind="stable")
                 tcp_grasps = transform_poses(grasps[order], self.camera_to_tcp)
                 ranked_grasps = tcp_grasps.tolist()
                 ranked_xyzrxryrz = [matrix_to_xyzrxryrz(pose) for pose in tcp_grasps]
@@ -727,6 +966,8 @@ class PerceptionService:
                     gripper_info,
                     max_vis,
                     bin_collision_points=bin_collision_points,
+                    scene_geometry=scene_geometry,
+                    camera_to_tcp=self.camera_to_tcp,
                 )
                 seg_rgb = render_segmentation_overlay(
                     color_image,
@@ -901,6 +1142,15 @@ class PerceptionService:
             keep_mask,
             camera_to_planner,
         )
+        if getattr(self.args, "depth", "nvidia") == "nvidia":
+            filtered_depth, object_pcs = lift_grounded_object_points(
+                filtered_depth,
+                object_pcs,
+                object_masks,
+                scene_geometry,
+                intrinsics,
+                depth_scale,
+            )
         filtered_depth = project_unsegmented_to_bin_floor(
             filtered_depth,
             object_masks,
@@ -1024,6 +1274,7 @@ class PerceptionService:
         min_centerline_px = int(getattr(self.args, "min_centerline_px", 45))
         num_grasp_angles = int(getattr(self.args, "num_grasp_angles", 9))
         max_grasp_roll_deg = float(getattr(self.args, "max_grasp_roll_deg", 75.0))
+        hose_grasp_z_offset = float(getattr(self.args, "hose_grasp_z_offset", 0.0))
         bin_wall_margin_m = float(getattr(self.args, "bin_wall_margin", 0.02))
         min_hose_length_m = float(getattr(self.args, "min_hose_length", 0.04))
 
@@ -1048,6 +1299,7 @@ class PerceptionService:
                     pose_info,
                     num_angles=num_grasp_angles,
                     max_roll_deg=max_grasp_roll_deg,
+                    z_offset_m=hose_grasp_z_offset,
                 )
                 hose_poses.append(pose_info)
 
@@ -1057,8 +1309,10 @@ class PerceptionService:
             bin_wall_margin_m=bin_wall_margin_m,
             min_hose_length_m=min_hose_length_m,
         )
-        # Order hoses by height / distance to camera (closest to camera first)
-        hose_poses.sort(key=lambda item: float(item["pose_camera"][2, 3]))
+        # Order hoses by horizontal distance to bin center (most centered first)
+        hose_poses = sort_hoses_by_center(
+            hose_poses, bin_geometry=scene_geometry, camera_to_planner=camera_to_planner
+        )
         hose_seg_ms = (time.perf_counter() - t_seg) * 1000.0
 
         # 4. Run GraspGenX collision check sequentially per hose center (most vertical first, stop at first valid)
@@ -1093,6 +1347,17 @@ class PerceptionService:
         ranked_xyzrxryrz = []
         if selected_rank is not None:
             valid_grasps_cam = hose_poses[selected_rank]["valid_grasps"]
+            tag_pose_cam = scene_geometry.get("tag_pose_camera") if isinstance(scene_geometry, dict) else None
+            if len(valid_grasps_cam) > 1 and tag_pose_cam is not None:
+                # Primary: most vertical approach (smallest planner Z); tie-breaker (e.g. 0/180-deg symmetric twins):
+                # smallest |y| distance from mounted camera position to AprilTag local Y=0
+                y_dists = camera_y_dist_to_tag(valid_grasps_cam, self.camera_to_tcp, tag_pose_cam)
+                approach_z = np.einsum("j,kj->k", camera_to_planner[2, :3], valid_grasps_cam[:, :3, 2])
+                order = np.lexsort((y_dists, np.round(approach_z, 5)))
+                valid_grasps_cam = valid_grasps_cam[order]
+                hose_poses[selected_rank]["valid_grasps"] = valid_grasps_cam
+                if "valid_grasps_base" in hose_poses[selected_rank]:
+                    hose_poses[selected_rank]["valid_grasps_base"] = hose_poses[selected_rank]["valid_grasps_base"][order]
             tcp_grasps = transform_poses(valid_grasps_cam, self.camera_to_tcp)
             ranked_grasps = tcp_grasps.tolist()
             ranked_xyzrxryrz = [matrix_to_xyzrxryrz(pose) for pose in tcp_grasps]
@@ -1198,6 +1463,175 @@ class PerceptionService:
             },
         }
 
+    def get_hose_cuboids(self):
+        """Segment the held hose after hose_picking and return collision cuboids in the blade AprilTag frame."""
+        t0 = time.perf_counter()
+        tag_id = int(getattr(self.args, "hose_tag_id", DEFAULT_HOSE_TAG_ID))
+        tag_size_m = float(getattr(self.args, "hose_tag_size", DEFAULT_HOSE_TAG_SIZE_M))
+        depth_window_m = float(getattr(self.args, "hose_depth_window", 0.30))
+        max_dist_from_tag_m = float(getattr(self.args, "hose_max_dist_from_tag", 0.30))
+        max_y_tag_m = float(getattr(self.args, "hose_max_y_tag", 0.02))
+        gripper_width_x_m = float(getattr(self.args, "hose_gripper_width_x", 0.10))
+        cluster_radius_m = float(getattr(self.args, "hose_cluster_radius", 0.045))
+        cuboid_size_m = float(getattr(self.args, "hose_cuboid_size", 0.025))
+        max_held_points = int(getattr(self.args, "hose_max_held_points", DEFAULT_HOSE_MAX_HELD_POINTS))
+
+        # 1. Wait until the blade AprilTag is detected on the hose inspection camera
+        tag_timeout_s = float(getattr(self.args, "hose_tag_timeout", 10.0))
+        self._set_state("get_hose_cuboids: capture", f"Waiting for blade AprilTag ID {tag_id}...")
+        t_cap = time.perf_counter()
+        if "capture_hose_camera_frame" not in self.__dict__:
+            color_image, depth_m, intrinsics, tag = self.capture_hose_camera_frame_with_tag(
+                tag_id=tag_id, tag_size_m=tag_size_m, timeout_s=tag_timeout_s
+            )
+            K = np.array(
+                [[intrinsics.fx, 0.0, intrinsics.ppx], [0.0, intrinsics.fy, intrinsics.ppy], [0.0, 0.0, 1.0]],
+                dtype=np.float64,
+            )
+            coeffs = getattr(intrinsics, "coeffs", None)
+            dist = np.asarray(coeffs, dtype=np.float64).reshape(-1) if coeffs is not None else np.zeros(5, dtype=np.float64)
+        else:
+            deadline = t_cap + tag_timeout_s
+            tag = None
+            attempts = 0
+            while True:
+                attempts += 1
+                color_image, depth_m, intrinsics = self.capture_hose_camera_frame()
+                K = np.array(
+                    [[intrinsics.fx, 0.0, intrinsics.ppx], [0.0, intrinsics.fy, intrinsics.ppy], [0.0, 0.0, 1.0]],
+                    dtype=np.float64,
+                )
+                coeffs = getattr(intrinsics, "coeffs", None)
+                dist = np.asarray(coeffs, dtype=np.float64).reshape(-1) if coeffs is not None else np.zeros(5, dtype=np.float64)
+                tag = find_target_tag(color_image, K, dist, tag_id=tag_id, tag_size_m=tag_size_m)
+                if tag is not None:
+                    break
+                if time.perf_counter() >= deadline:
+                    raise RuntimeError(
+                        f"AprilTag 36h11 ID {tag_id} was not detected within {tag_timeout_s:.1f}s ({attempts} frame(s))."
+                    )
+        capture_ms = (time.perf_counter() - t_cap) * 1000.0
+
+        # 2. Segment held hose and generate collision cuboids
+        self._set_state("get_hose_cuboids: segment", "Segmenting held hose and generating cuboids...")
+        t_seg = time.perf_counter()
+
+        held_mask, held_pts_cam, held_pts_tag = segment_held_object(
+            depth_m,
+            intrinsics,
+            tag,
+            depth_window_m=depth_window_m,
+            max_dist_from_tag_m=max_dist_from_tag_m,
+            max_y_tag_m=max_y_tag_m,
+            gripper_width_x_m=gripper_width_x_m,
+            cluster_radius_m=cluster_radius_m,
+        )
+        num_held_points = int(len(held_pts_tag))
+        entangled = num_held_points > max_held_points
+        accepted = not entangled
+        cuboids = (
+            []
+            if entangled
+            else generate_hose_cuboids(
+                held_pts_cam,
+                held_pts_tag,
+                tag["pose_camera"],
+                cuboid_size_m=cuboid_size_m,
+            )
+        )
+        seg_ms = (time.perf_counter() - t_seg) * 1000.0
+        total_ms = (time.perf_counter() - t0) * 1000.0
+
+        formatted_cuboids = []
+        for cuboid in cuboids:
+            length, width, depth = (float(s) for s in cuboid["size"])
+            pose_tag = np.eye(4, dtype=np.float64)
+            pose_tag[:3, 3] = np.asarray(cuboid["center_tag"], dtype=np.float64)
+            pose_tcp = HOSE_TAG_TO_TCP @ pose_tag
+            formatted_cuboids.append(
+                {
+                    "label": cuboid["label"],
+                    "length": length,
+                    "width": width,
+                    "depth": depth,
+                    "xyzrxryrz": matrix_to_xyzrxryrz(pose_tcp),
+                }
+            )
+
+        if self.vis is not None:
+            def _vis_hose_cuboids():
+                self.vis.scene.reset()
+                if len(held_pts_tag) > 0:
+                    visualize_pointcloud(
+                        self.vis,
+                        "hose_cuboids/held_points",
+                        held_pts_tag,
+                        [255, 60, 60] if entangled else [0, 255, 100],
+                        size=0.0025,
+                    )
+                cuboid_rgb = ((255, 165, 0), (255, 255, 0), (255, 0, 255))
+                for c_idx, (cuboid, col) in enumerate(zip(cuboids, cuboid_rgb)):
+                    box_mesh = trimesh.creation.box(extents=cuboid["size"])
+                    pose_tag = np.eye(4, dtype=np.float64)
+                    pose_tag[:3, 3] = np.asarray(cuboid["center_tag"], dtype=np.float64)
+                    visualize_mesh(
+                        self.vis,
+                        f"hose_cuboids/cuboid_{c_idx}",
+                        box_mesh,
+                        color=list(col),
+                        transform=pose_tag,
+                    )
+
+                preview = np.asarray(color_image, dtype=np.uint8).copy()
+                if np.any(held_mask):
+                    overlay = preview.copy()
+                    overlay[held_mask] = (0, 60, 255) if entangled else (0, 255, 100)
+                    preview = cv2.addWeighted(preview, 0.6, overlay, 0.4, 0.0)
+                cuboid_bgr = ((0, 165, 255), (0, 255, 255), (255, 0, 255))
+                for cuboid, col in zip(cuboids, cuboid_bgr):
+                    draw_cuboid_3d(preview, cuboid["pose_camera"], cuboid["size"], K, dist, color=col)
+                cv2.drawFrameAxes(preview, K, dist, tag["rvec"], tag["tvec"], tag_size_m * 0.75, 2)
+                status_label = "ENTANGLED (REJECTED)" if entangled else f"{len(formatted_cuboids)} cuboid(s)"
+                cv2.putText(
+                    preview,
+                    f"get_hose_cuboids: {status_label}, {num_held_points} pts",
+                    (12, 28),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.7,
+                    (0, 60, 255) if entangled else (255, 255, 255),
+                    2,
+                )
+                h, w = preview.shape[:2]
+                if w > 640:
+                    scale = 640.0 / float(w)
+                    preview = cv2.resize(preview, (640, int(round(h * scale))), interpolation=cv2.INTER_AREA)
+                self._update_seg_image(cv2.cvtColor(preview, cv2.COLOR_BGR2RGB))
+
+            self._submit_vis(_vis_hose_cuboids)
+
+        self._set_state(
+            "idle",
+            f"get_hose_cuboids done: {'REJECTED (entangled)' if entangled else 'ACCEPTED'}, "
+            f"{len(formatted_cuboids)} cuboid(s), {num_held_points} pts ({total_ms:.0f} ms)",
+        )
+        print(
+            f"[Timing] get_hose_cuboids [ms] — capture: {capture_ms:.1f} | seg+cuboids: {seg_ms:.1f} | "
+            f"total: {total_ms:.1f} | accepted={accepted} ({num_held_points}/{max_held_points} pts)",
+            flush=True,
+        )
+
+        return {
+            "status": "ok",
+            "service": "get_hose_cuboids",
+            "accepted": accepted,
+            "cuboids": formatted_cuboids,
+            "timing_ms": {
+                "capture": round(capture_ms, 2),
+                "segment_and_cuboids": round(seg_ms, 2),
+                "total": round(total_ms, 2),
+            },
+        }
+
     def handle_request(self, request):
         """Dispatch an incoming JSON request dictionary to the requested perception service."""
         part = None
@@ -1224,6 +1658,8 @@ class PerceptionService:
             return self.bin_picking(part=part, success=success)
         if service in ("hose-picking", "hose_picking", "hosepicking"):
             return self.hose_picking(part=part)
+        if service in ("get_hose_cuboids", "get-hose-cuboids", "gethosecuboids"):
+            return self.get_hose_cuboids()
         if service in ("pull_bin", "pull-bin", "pullbin"):
             return self.pull_bin(part=part)
 
@@ -1265,6 +1701,17 @@ def parse_args():
 
     # Model Paths & Configuration
     parser.add_argument("--serial", type=str, default="233522074894", help="Intel RealSense camera serial number.")
+    parser.add_argument("--hose-camera-serial", type=str, default="337322073853", help="Secondary RealSense camera serial for get_hose_cuboids.")
+    parser.add_argument("--hose-tag-id", type=int, default=DEFAULT_HOSE_TAG_ID, help="Blade AprilTag 36h11 ID for get_hose_cuboids (default: 0).")
+    parser.add_argument("--hose-tag-size", type=float, default=DEFAULT_HOSE_TAG_SIZE_M, help="Blade AprilTag size in meters for get_hose_cuboids (default: 0.020).")
+    parser.add_argument("--hose-depth-window", type=float, default=0.30, help="Depth window (m) around blade AprilTag for held hose segmentation.")
+    parser.add_argument("--hose-max-dist-from-tag", type=float, default=0.30, help="Trim 3D points further than this distance (m) from the blade AprilTag (default: 0.30).")
+    parser.add_argument("--hose-max-y-tag", type=float, default=0.02, help="Lower Y edge (m) of the gripper exclusion rectangle above blade AprilTag.")
+    parser.add_argument("--hose-gripper-width-x", type=float, default=0.10, help="X width (m) of the gripper exclusion rectangle above blade AprilTag (default: 0.10).")
+    parser.add_argument("--hose-cluster-radius", type=float, default=0.045, help="3D region-growing radius (m) linking self-occluded hose segments (default: 0.045).")
+    parser.add_argument("--hose-cuboid-size", type=float, default=0.025, help="Side length (m) of each hose collision cuboid.")
+    parser.add_argument("--hose-max-held-points", type=int, default=DEFAULT_HOSE_MAX_HELD_POINTS, help="Reject pick as entangled if segmented held-hose point cloud exceeds this count (default: 15000).")
+    parser.add_argument("--hose-tag-timeout", type=float, default=10.0, help="Max seconds to wait for blade AprilTag detection in get_hose_cuboids (default: 10.0).")
     parser.add_argument("--fastsam-model", default=FASTSAM_DEFAULT_MODEL, help="FastSAM checkpoint path.")
     parser.add_argument("--depth", choices=("nvidia", "intel"), default="nvidia", help="Depth source: 'nvidia' (Fast-FoundationStereo) or 'intel' (RealSense native depth).")
     parser.add_argument("--ffs-model", type=Path, default=None, help="Optional local ONNX path for Fast-FoundationStereo.")
@@ -1279,6 +1726,7 @@ def parse_args():
     parser.add_argument("--min-hose-length", type=float, default=0.04, help="Minimum 3D OBB longest extent (m) for a valid hose segment.")
     parser.add_argument("--num-grasp-angles", type=int, default=9, help="Number of rotated parallel-gripper grasp angles per hose center.")
     parser.add_argument("--max-grasp-roll-deg", type=float, default=75.0, help="Max roll angle (deg) around each hose centerline.")
+    parser.add_argument("--hose-grasp-z-offset", type=float, default=-0.005, help="Offset (m) along each hose grasp's local +Z approach axis (negative pulls back for a shallower bite).")
     parser.add_argument("--gripper-name", default="robotiq_hande_ext", help="Gripper asset name.")
     parser.add_argument("--checkpoints", type=Path, default=None, help="GraspGenX checkpoint root directory.")
     parser.add_argument("--gen-pth", default=None, help="Generator checkpoint filename.")

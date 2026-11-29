@@ -40,7 +40,10 @@ def load_camera_to_tcp(extrinsics_path):
 
 
 def compute_bin_center_pose_camera(scene_geometry):
-    """Return the 4x4 bin bottom-plane center pose in the camera frame."""
+    """Return the 4x4 bin center pose in the camera frame."""
+    if isinstance(scene_geometry, dict) and scene_geometry.get("bin_center_pose_camera") is not None:
+        return np.asarray(scene_geometry["bin_center_pose_camera"], dtype=np.float64)
+
     vertices = np.asarray(scene_geometry["vertices_camera"], dtype=np.float64)
     bottom_center_cam = vertices[4:8].mean(axis=0)
 
@@ -281,7 +284,7 @@ def main(part, record_pose=False, extrinsics_path=DEFAULT_EXTRINSICS, pose_outpu
     config = rs.config()
     if serial:
         config.enable_device(serial)
-    config.enable_stream(rs.stream.depth, 1280, 720, rs.format.z16, 15)
+    config.enable_stream(rs.stream.depth, 848, 480, rs.format.z16, 10)
     config.enable_stream(rs.stream.color, 1280, 720, rs.format.bgr8, 15)
 
     pipeline.start(config)

@@ -234,7 +234,7 @@ def main(scene_mode, fastsam_model, record_pose, extrinsics_path, pose_output, s
     config = rs.config()
     if serial:
         config.enable_device(serial)
-    config.enable_stream(rs.stream.depth, 1280, 720, rs.format.z16, 15)
+    config.enable_stream(rs.stream.depth, 848, 480, rs.format.z16, 10)
     config.enable_stream(rs.stream.color, 1280, 720, rs.format.bgr8, 15)
 
     profile = pipeline.start(config)

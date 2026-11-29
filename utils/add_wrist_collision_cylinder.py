@@ -31,7 +31,7 @@ def add_wrist_cylinder(
     camera_z_offset: float = 0.0,
     include_visual: bool = False,
 ):
-    """Append a wrist collision cylinder (and optional camera cuboid) to coll_mesh.obj."""
+    """Append a wrist cylinder, an optional camera cuboid, and an IO coupler to coll_mesh.obj."""
     coll_path = gripper_dir / "coll_mesh.obj"
     base_backup_path = gripper_dir / "coll_mesh_base.obj"
 
@@ -49,13 +49,20 @@ def add_wrist_cylinder(
     extra_meshes = [cylinder]
 
     cam_z_height = height / 2.0 if camera_height is None else float(camera_height)
+    camera_z_center = z_base_top + camera_z_offset - cam_z_height / 2.0
     if include_camera:
         # Camera cuboid extending upward (-Z) from the flange for half the wrist cylinder height
         camera_box = trimesh.creation.box(extents=[camera_length, camera_depth, cam_z_height])
         camera_box.apply_translation(
-            [camera_x_offset, camera_y_offset, z_base_top + camera_z_offset - cam_z_height / 2.0]
+            [camera_x_offset, camera_y_offset, camera_z_center]
         )
         extra_meshes.append(camera_box)
+
+    io_coupler_box = trimesh.creation.box(extents=[0.02, 0.02, cam_z_height])
+    io_coupler_box.apply_translation(
+        [-camera_x_offset, -camera_y_offset+0.01, camera_z_center]
+    )
+    extra_meshes.append(io_coupler_box)
 
     merged_coll = trimesh.util.concatenate([base_mesh, *extra_meshes])
     merged_coll.export(coll_path)
@@ -66,9 +73,13 @@ def add_wrist_cylinder(
         z_cam_top = z_base_top + camera_z_offset
         print(
             f"  Camera cuboid: extents=[{camera_length:.4f}, {camera_depth:.4f}, {cam_z_height:.4f}] m, "
-            f"center=[{camera_x_offset:.4f}, {camera_y_offset:.4f}, {z_cam_top - cam_z_height / 2.0:.4f}] m, "
+            f"center=[{camera_x_offset:.4f}, {camera_y_offset:.4f}, {camera_z_center:.4f}] m, "
             f"Z range=[{z_cam_top - cam_z_height:.4f}, {z_cam_top:.4f}] m"
         )
+    print(
+        f"  IO coupler cuboid: extents=[0.0200, 0.0200, {cam_z_height:.4f}] m, "
+        f"center=[{-camera_x_offset:.4f}, {-camera_y_offset:.4f}, {camera_z_center:.4f}] m"
+    )
     print(f"  New coll_mesh bounds: {np.round(merged_coll.bounds, 4).tolist()}")
 
     if include_visual:
@@ -85,7 +96,7 @@ def add_wrist_cylinder(
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="Add a wrist/forearm collision cylinder (and optional camera cuboid) to a gripper mesh."
+        description="Add wrist, optional camera, and IO coupler collision geometry to a gripper mesh."
     )
     parser.add_argument("--gripper", default="robotiq_hande_ext", help="Gripper directory name under x_grippers.")
     parser.add_argument("--grippers-dir", type=Path, default=DEFAULT_GRIPPERS_DIR, help="Path to x_grippers directory.")

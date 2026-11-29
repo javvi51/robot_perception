@@ -1,0 +1,37 @@
+# Bin Library Configuration for Robot Grasping Pipeline
+# All dimensions are in meters, angles in degrees.
+# Origin is at the AprilTag on the top-right rim corner
+# Bin expands from (0, Length) in X, (0, Width) in Y and from z=0 to z=-Height.
+# Default bin frame is rotated +90 degrees about Z relative to the AprilTag.
+
+tag_size_m: 0.02
+bins:
+  - tag_id: 0
+    side_tag_id: 1
+    name: "part_a"
+    part: "part_a"
+    latch_offset_in_tag_m: [0.0, 0.065, 0.016]  # [dx, dy, dz] (m) from side AprilTag center to rim latching point
+    dimensions:
+      length: 0.545      # X-axis length
+      width: 0.365       # Y-axis width
+      height: 0.20      # Z-axis depth
+    parameters:
+      taper_angle: 4.0   # Standard wall taper
+      cutout: false     # Has a lowered front wall?
+      cutout_height: 0.12 # Z-level where cutout shelf sits
+      taper2: 0.09       # Taper angle specifically for the cutout wall
+
+  - tag_id: 2
+    side_tag_id: 3
+    name: "part_b"
+    part: "part_b"
+    latch_offset_in_tag_m: [0.0, 0.065, 0.016]  # [dx, dy, dz] (m) from side AprilTag center to rim latching point
+    dimensions:
+      length: 0.545      # X-axis length
+      width: 0.365       # Y-axis width
+      height: 0.20      # Z-axis depth
+    parameters:
+      taper_angle: 4.0   # Standard wall taper
+      cutout: false     # Has a lowered front wall?
+      cutout_height: 0.12 # Z-level where cutout shelf sits
+      taper2: 0.09       # Taper angle specifically for the cutout wall

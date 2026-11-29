@@ -6,7 +6,7 @@
 
 tag_size_m: 0.06
 bins:
-  - tag_id: 0
+  - tag_id: 6
     side_tag_id: 1
     name: "LiU Blue"
     part: "part_a"
@@ -64,4 +64,52 @@ bins:
       taper_angle: 0.0
       cutout: false     # Full walls all around
       cutout_height: 0.09
-      taper2: 4.0      
+      taper2: 4.0
+
+  - tag_id: 0
+    side_tag_id: 7
+    name: "part_a"
+    part: "part_a"
+    latch_offset_in_tag_m: [0.0, 0.04, 0.05]  # [dx, dy, dz] (m) from side AprilTag center to rim latching point
+    side_tag_position: [0.0, 0.185, -0.095]
+    dimensions:
+      length: 0.545      # X-axis length
+      width: 0.365       # Y-axis width
+      height: 0.204      # Z-axis depth
+    parameters:
+      taper_angle: 4.0   # Standard wall taper
+      cutout: false     # Has a lowered front wall?
+      cutout_height: 0.12 # Z-level where cutout shelf sits
+      taper2: 0.09       # Taper angle specifically for the cutout wall
+
+  - tag_id: 8
+    side_tag_id: 9
+    name: "part_b"
+    part: "part_b"
+    latch_offset_in_tag_m: [0.0, 0.03, 0.05]  # [dx, dy, dz] (m) from side AprilTag center to rim latching point
+    side_tag_position: [0.0, 0.18, -0.093]
+    dimensions:
+      length: 0.545      # X-axis length
+      width: 0.365       # Y-axis width
+      height: 0.204    # Z-axis depth
+    parameters:
+      taper_angle: 4.0   # Standard wall taper
+      cutout: false     # Has a lowered front wall?
+      cutout_height: 0.12 # Z-level where cutout shelf sits
+      taper2: 0.09       # Taper angle specifically for the cutout wall
+
+  - tag_id: 10
+    side_tag_id: 9
+    name: "part_d"
+    part: "part_d"
+    latch_offset_in_tag_m: [0.0, 0.03, 0.05]  # [dx, dy, dz] (m) from side AprilTag center to rim latching point
+    side_tag_position: [0.0, 0.18, -0.093]
+    dimensions:
+      length: 0.545      # X-axis length
+      width: 0.365       # Y-axis width
+      height: 0.20     # Z-axis depth
+    parameters:
+      taper_angle: 4.0   # Standard wall taper
+      cutout: false     # Has a lowered front wall?
+      cutout_height: 0.12 # Z-level where cutout shelf sits
+      taper2: 0.09       # Taper angle specifically for the cutout wall
