@@ -13,8 +13,8 @@ pointnet2_ops/build/
 *.egg-info/
 
 uv.lock
-utils/calibrated_extrinsics.yaml
-utils/object_poses.yaml
+config/calibrated_extrinsics.yaml
+config/object_poses.yaml
 .venv/
 .git/
 .idea/
@@ -29,13 +29,9 @@ runs_local/
 *.log
 *.mp4
 swipat/
-mcp/
 *.pub
 ssh_key
 # External dependencies cloned at runtime
 ext/*
 assets/robotiq_hande_thin
-# end2end: generated merged robot URDFs/configs + run outputs (not committed)
-end2end/curobo_assets/
-end2end/runs/
 
