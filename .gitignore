@@ -27,7 +27,6 @@ runs_ord/
 runs_local/
 *.deb
 *.log
-*.mp4
 swipat/
 *.pub
 ssh_key

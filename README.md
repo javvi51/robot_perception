@@ -13,9 +13,7 @@ It integrates four core perception & planning components over Intel RealSense D4
 
 ## Pipeline Architecture
 
-<!-- Placeholder: replace with perception pipeline diagram -->
-![Perception Pipeline Architecture](docs/media/perception_pipeline.png)
-> *Placeholder: Add your architecture / dataflow diagram at `docs/media/perception_pipeline.png` showing stereo IR capture -> Fast-FoundationStereo -> AprilTag bin/blade localization -> FastSAM / hose ridge segmentation -> GraspGenX / collision cuboids -> ZMQ TCP poses.*
+![Perception Pipeline Architecture](media/vision_pipe.jpg)
 
 ---
 
@@ -184,14 +182,11 @@ uv run --no-sync pytest tests/test_get_object_pose.py tests/test_perception_pipe
 
 ## Robot Demonstration Video
 
-<!-- Placeholder: replace with robot demonstration video -->
-> *Placeholder: Embed or link your real-robot demonstration video here (e.g., `docs/media/robot_demo.mp4` or YouTube link showing `pull_bin`, `bin_picking`, `hose_picking`, and `get_hose_cuboids` in action).*
+<video src="media/video.mp4" controls width="100%">
+  Your viewer does not support embedded video. <a href="media/video.mp4">Download / watch the robot demonstration video</a>.
+</video>
 
-```markdown
-<!-- Example once recorded:
-[![Robot Perception Pipeline Demo](docs/media/robot_demo_thumb.png)](https://your-video-link-here)
--->
-```
+> Direct link: [media/video.mp4](media/video.mp4)
 
 ---
 
