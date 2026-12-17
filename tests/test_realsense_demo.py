@@ -1536,9 +1536,11 @@ def test_perception_get_hose_cuboids_returns_length_width_depth_xyzrxryrz(monkey
         assert np.isclose(cuboid["xyzrxryrz"][2], 0.04, atol=1e-6)
         np.testing.assert_allclose(cuboid["xyzrxryrz"][3:], expected_rvec, atol=1e-6)
 
-    # Entangled case: > DEFAULT_HOSE_MAX_HELD_POINTS -> rejected with empty cuboids
-    over_limit = perception.DEFAULT_HOSE_MAX_HELD_POINTS + 1
-    big_pts = np.zeros((over_limit, 3), dtype=np.float32)
+    # Entangled case: > DEFAULT_HOSE_MAX_HELD_VOXELS unique 5mm voxels -> rejected with empty cuboids
+    over_limit = perception.DEFAULT_HOSE_MAX_HELD_VOXELS + 1
+    big_pts = np.column_stack(
+        [np.arange(over_limit, dtype=np.float32) * 0.01, np.zeros(over_limit, dtype=np.float32), np.zeros(over_limit, dtype=np.float32)]
+    )
     monkeypatch.setattr(
         perception,
         "segment_held_object",
@@ -1657,6 +1659,8 @@ def test_segment_held_object_rejects_background_bridged_via_gripper():
     depth[5:20, 26:55] = 0.50
     # Background structure on the right (rows 20..50, cols 48..55) at z=0.50m connected ONLY via the arm above
     depth[20:50, 48:55] = 0.50
+    # Isolated sparse flying-pixel noise point inside the ROI
+    depth[55, 15] = 0.50
 
     held_mask, held_pts_cam, held_pts_tag = segment_held_object(
         depth,
@@ -1675,8 +1679,10 @@ def test_segment_held_object_rejects_background_bridged_via_gripper():
     assert np.any(held_mask[12:20, 4:8])
     # Background on the right (connected only through gripper/arm above) is NOT segmented
     assert not np.any(held_mask[30:50, 48:55])
-    # Gripper directly above tag (inside 10cm rectangle) is NOT segmented
-    assert not np.any(held_mask[5:20, 26:34])
+    # Gripper + robot arm above tag is NOT segmented
+    assert not np.any(held_mask[5:20, 26:55])
+    # Isolated sparse noise pixel is rejected by dense voxelization
+    assert not held_mask[55, 15]
 
     # Verify 30cm distance trim + permissive self-occlusion bridging (3.5cm depth jump bridged, >30cm trimmed)
     depth2 = np.full((60, 60), 0.90, dtype=np.float32)  # 40cm behind tag (> 30cm trim)

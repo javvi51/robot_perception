@@ -186,12 +186,12 @@ def parse_args():
     parser.add_argument(
         "--emitter",
         action=argparse.BooleanOptionalAction,
-        default=True,
+        default=False,
         help="Enable the IR dot projector (helps RealSense depth on textureless surfaces).",
     )
     parser.add_argument("--z-min", type=float, default=0.1, help="Min depth to keep (m).")
     parser.add_argument("--z-max", type=float, default=2.0, help="Max depth to keep (m).")
-    parser.add_argument("--viser-port", type=int, default=8080, help="Viser server port.")
+    parser.add_argument("--viser-port", type=int, default=8085, help="Viser server port.")
     return parser.parse_args()
 
 

@@ -1112,7 +1112,7 @@ def parse_args():
     parser.add_argument(
         "--emitter",
         action=argparse.BooleanOptionalAction,
-        default=True,
+        default=False,
         help="Enable the IR dot projector.",
     )
     parser.add_argument("--hose-diameter", type=float, default=0.015, help="Known hose diameter (m).")

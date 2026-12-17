@@ -75,7 +75,7 @@ bins:
     dimensions:
       length: 0.545      # X-axis length
       width: 0.365       # Y-axis width
-      height: 0.204      # Z-axis depth
+      height: 0.198     # Z-axis depth
     parameters:
       taper_angle: 4.0   # Standard wall taper
       cutout: false     # Has a lowered front wall?
@@ -91,14 +91,14 @@ bins:
     dimensions:
       length: 0.545      # X-axis length
       width: 0.365       # Y-axis width
-      height: 0.204    # Z-axis depth
+      height: 0.198   # Z-axis depth
     parameters:
       taper_angle: 4.0   # Standard wall taper
       cutout: false     # Has a lowered front wall?
       cutout_height: 0.12 # Z-level where cutout shelf sits
       taper2: 0.09       # Taper angle specifically for the cutout wall
 
-  - tag_id: 10
+  - tag_id: 4
     side_tag_id: 9
     name: "part_d"
     part: "part_d"

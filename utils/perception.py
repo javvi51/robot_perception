@@ -57,10 +57,15 @@ from utils.get_hose_pose import (
     sort_hoses_by_center,
 )
 from utils.hose_collision import (
-    DEFAULT_MAX_HELD_POINTS as DEFAULT_HOSE_MAX_HELD_POINTS,
+    DEFAULT_ENTANGLEMENT_VOXEL_M as DEFAULT_HOSE_ENTANGLEMENT_VOXEL_M,
+    DEFAULT_MAX_HELD_VOXELS as DEFAULT_HOSE_MAX_HELD_VOXELS,
+    DEFAULT_MIN_POINTS_PER_VOXEL as DEFAULT_HOSE_MIN_POINTS_PER_VOXEL,
+    DEFAULT_MIN_VOXEL_NEIGHBORS as DEFAULT_HOSE_MIN_VOXEL_NEIGHBORS,
     DEFAULT_TAG_ID as DEFAULT_HOSE_TAG_ID,
     DEFAULT_TAG_SIZE_M as DEFAULT_HOSE_TAG_SIZE_M,
     _fill_splat_holes,
+    compute_gripper_exclusion_mask,
+    count_occupied_voxels,
     draw_cuboid_3d,
     find_target_tag,
     generate_hose_cuboids,
@@ -583,13 +588,11 @@ class PerceptionService:
         pipeline = rs.pipeline()
         profile = None
         last_exc = None
-        # Prefer 1920x1080 RGB for reliable small-AprilTag detection + 848x480 stereo IR for dense FFS depth
+        # Match hose_collision.py exactly: 1280x720 RGB + 848x480 stereo IR for FFS depth
         for cw, ch, color_fps, ir_fps in (
-            (1920, 1080, 15, 15),
-            (1920, 1080, 8, 10),
-            (1920, 1080, 8, 6),
             (1280, 720, 15, 15),
             (1280, 720, 15, 10),
+            (1280, 720, 6, 6),
         ):
             config = rs.config()
             if serial:
@@ -628,10 +631,10 @@ class PerceptionService:
             pipeline.wait_for_frames()
 
     def capture_hose_camera_frame_with_tag(self, tag_id, tag_size_m, timeout_s=10.0):
-        """Wait at full camera FPS for the blade AprilTag on 1920x1080 RGB, then run FFS on native 848x480 IR depth.
+        """Wait at full camera FPS for the blade AprilTag on 1280x720 RGB, then compute aligned FFS depth.
 
-        Does NOT align/splat depth to RGB: transforms the detected AprilTag pose from the color
-        camera frame into the IR1 frame and returns native dense IR depth + IR intrinsics.
+        Matches hose_collision.py exactly: runs Fast-FoundationStereo on 848x480 stereo IR, aligns
+        depth to the 1280x720 color frame, and fills 1-2 px splatting holes.
         """
         if self.ffs_model is None:
             self.load_models()
@@ -704,42 +707,14 @@ class PerceptionService:
                     f"AprilTag 36h11 ID {tag_id} was not detected within {timeout_s:.1f}s ({attempts} frame(s))."
                 )
 
-        # Native dense 848x480 stereo depth in IR1 frame (no RGB alignment / no splat holes)
+        # Match hose_collision.py exactly: FFS stereo depth aligned to 1280x720 color + splat hole fill
         ir_intr = self._hose_cam_ir_intrinsics
         ir_depth = ffs_depth_from_stereo(
             self.ffs_model, left_ir, right_ir, ir_intr, self._hose_cam_baseline_m
         )
-
-        # Transform AprilTag pose from color frame -> IR1 frame and project tag corners into IR1 image
-        T_color_to_ir = np.eye(4, dtype=np.float64)
-        T_color_to_ir[:3, :3] = np.asarray(self._hose_cam_color_to_ir_extr.rotation, dtype=np.float64).reshape(3, 3)
-        T_color_to_ir[:3, 3] = np.asarray(self._hose_cam_color_to_ir_extr.translation, dtype=np.float64).reshape(3)
-        pose_ir = T_color_to_ir @ np.asarray(tag_color["pose_camera"], dtype=np.float64)
-        rvec_ir, _ = cv2.Rodrigues(pose_ir[:3, :3])
-        tvec_ir = pose_ir[:3, 3].reshape(3, 1)
-
-        half = float(tag_size_m) * 0.5
-        obj_pts = np.array(
-            [[-half, half, 0.0], [half, half, 0.0], [half, -half, 0.0], [-half, -half, 0.0]],
-            dtype=np.float64,
-        )
-        K_ir = np.array(
-            [[ir_intr.fx, 0.0, ir_intr.ppx], [0.0, ir_intr.fy, ir_intr.ppy], [0.0, 0.0, 1.0]],
-            dtype=np.float64,
-        )
-        ir_coeffs = getattr(ir_intr, "coeffs", None)
-        dist_ir = np.asarray(ir_coeffs, dtype=np.float64).reshape(-1) if ir_coeffs is not None else np.zeros(5, dtype=np.float64)
-        corners_ir, _ = cv2.projectPoints(obj_pts, rvec_ir, tvec_ir, K_ir, dist_ir)
-
-        tag_ir = {
-            **tag_color,
-            "rvec": rvec_ir,
-            "tvec": tvec_ir,
-            "corners": corners_ir.reshape(4, 2).astype(np.float32),
-            "pose_camera": pose_ir,
-        }
-        ir_bgr = cv2.cvtColor(left_ir, cv2.COLOR_GRAY2BGR)
-        return ir_bgr, ir_depth, ir_intr, tag_ir
+        depth_m = align_depth_to_color(ir_depth, ir_intr, color_intr, self._hose_cam_ir_to_color_extr)
+        depth_m = _fill_splat_holes(depth_m)
+        return last_color, depth_m, color_intr, tag_color
 
     def capture_hose_camera_frame(self):
         """Capture color (1280x720) + Fast-FoundationStereo depth (m) from the secondary hose inspection camera."""
@@ -1474,7 +1449,16 @@ class PerceptionService:
         gripper_width_x_m = float(getattr(self.args, "hose_gripper_width_x", 0.10))
         cluster_radius_m = float(getattr(self.args, "hose_cluster_radius", 0.045))
         cuboid_size_m = float(getattr(self.args, "hose_cuboid_size", 0.025))
-        max_held_points = int(getattr(self.args, "hose_max_held_points", DEFAULT_HOSE_MAX_HELD_POINTS))
+        max_held_voxels = int(getattr(self.args, "hose_max_held_voxels", DEFAULT_HOSE_MAX_HELD_VOXELS))
+        entanglement_voxel_m = float(
+            getattr(self.args, "hose_entanglement_voxel_size", DEFAULT_HOSE_ENTANGLEMENT_VOXEL_M)
+        )
+        min_points_per_voxel = int(
+            getattr(self.args, "hose_min_points_per_voxel", DEFAULT_HOSE_MIN_POINTS_PER_VOXEL)
+        )
+        min_voxel_neighbors = int(
+            getattr(self.args, "hose_min_voxel_neighbors", DEFAULT_HOSE_MIN_VOXEL_NEIGHBORS)
+        )
 
         # 1. Wait until the blade AprilTag is detected on the hose inspection camera
         tag_timeout_s = float(getattr(self.args, "hose_tag_timeout", 10.0))
@@ -1525,9 +1509,12 @@ class PerceptionService:
             max_y_tag_m=max_y_tag_m,
             gripper_width_x_m=gripper_width_x_m,
             cluster_radius_m=cluster_radius_m,
+            min_points_per_voxel=min_points_per_voxel,
+            min_voxel_neighbors=min_voxel_neighbors,
         )
         num_held_points = int(len(held_pts_tag))
-        entangled = num_held_points > max_held_points
+        num_held_voxels = count_occupied_voxels(held_pts_tag, voxel_size_m=entanglement_voxel_m)
+        entangled = num_held_voxels > max_held_voxels
         accepted = not entangled
         cuboids = (
             []
@@ -1561,12 +1548,30 @@ class PerceptionService:
         if self.vis is not None:
             def _vis_hose_cuboids():
                 self.vis.scene.reset()
+                gripper_mask, _, gripper_pts_tag = compute_gripper_exclusion_mask(
+                    depth_m,
+                    intrinsics,
+                    tag,
+                    max_y_tag_m=max_y_tag_m,
+                    gripper_width_x_m=gripper_width_x_m,
+                    max_dist_from_tag_m=max_dist_from_tag_m,
+                    min_points_per_voxel=min_points_per_voxel,
+                    min_voxel_neighbors=min_voxel_neighbors,
+                )
+                if len(gripper_pts_tag) > 0:
+                    visualize_pointcloud(
+                        self.vis,
+                        "hose_cuboids/gripper_exclusion",
+                        gripper_pts_tag,
+                        [220, 60, 60],
+                        size=0.0025,
+                    )
                 if len(held_pts_tag) > 0:
                     visualize_pointcloud(
                         self.vis,
                         "hose_cuboids/held_points",
                         held_pts_tag,
-                        [255, 60, 60] if entangled else [0, 255, 100],
+                        [255, 160, 0] if entangled else [0, 255, 100],
                         size=0.0025,
                     )
                 cuboid_rgb = ((255, 165, 0), (255, 255, 0), (255, 0, 255))
@@ -1583,9 +1588,12 @@ class PerceptionService:
                     )
 
                 preview = np.asarray(color_image, dtype=np.uint8).copy()
+                overlay = preview.copy()
+                if np.any(gripper_mask):
+                    overlay[gripper_mask] = (0, 0, 220)
                 if np.any(held_mask):
-                    overlay = preview.copy()
-                    overlay[held_mask] = (0, 60, 255) if entangled else (0, 255, 100)
+                    overlay[held_mask] = (0, 165, 255) if entangled else (0, 255, 100)
+                if np.any(gripper_mask) or np.any(held_mask):
                     preview = cv2.addWeighted(preview, 0.6, overlay, 0.4, 0.0)
                 cuboid_bgr = ((0, 165, 255), (0, 255, 255), (255, 0, 255))
                 for cuboid, col in zip(cuboids, cuboid_bgr):
@@ -1594,7 +1602,7 @@ class PerceptionService:
                 status_label = "ENTANGLED (REJECTED)" if entangled else f"{len(formatted_cuboids)} cuboid(s)"
                 cv2.putText(
                     preview,
-                    f"get_hose_cuboids: {status_label}, {num_held_points} pts",
+                    f"get_hose_cuboids: {status_label}, {num_held_voxels}/{max_held_voxels} vox",
                     (12, 28),
                     cv2.FONT_HERSHEY_SIMPLEX,
                     0.7,
@@ -1612,11 +1620,11 @@ class PerceptionService:
         self._set_state(
             "idle",
             f"get_hose_cuboids done: {'REJECTED (entangled)' if entangled else 'ACCEPTED'}, "
-            f"{len(formatted_cuboids)} cuboid(s), {num_held_points} pts ({total_ms:.0f} ms)",
+            f"{len(formatted_cuboids)} cuboid(s), {num_held_voxels} voxels ({total_ms:.0f} ms)",
         )
         print(
             f"[Timing] get_hose_cuboids [ms] — capture: {capture_ms:.1f} | seg+cuboids: {seg_ms:.1f} | "
-            f"total: {total_ms:.1f} | accepted={accepted} ({num_held_points}/{max_held_points} pts)",
+            f"total: {total_ms:.1f} | accepted={accepted} ({num_held_voxels}/{max_held_voxels} voxels, {num_held_points} pts)",
             flush=True,
         )
 
@@ -1702,7 +1710,7 @@ def parse_args():
     # Model Paths & Configuration
     parser.add_argument("--serial", type=str, default="233522074894", help="Intel RealSense camera serial number.")
     parser.add_argument("--hose-camera-serial", type=str, default="337322073853", help="Secondary RealSense camera serial for get_hose_cuboids.")
-    parser.add_argument("--hose-tag-id", type=int, default=DEFAULT_HOSE_TAG_ID, help="Blade AprilTag 36h11 ID for get_hose_cuboids (default: 0).")
+    parser.add_argument("--hose-tag-id", type=int, default=DEFAULT_HOSE_TAG_ID, help=f"Blade AprilTag 36h11 ID for get_hose_cuboids (default: {DEFAULT_HOSE_TAG_ID}).")
     parser.add_argument("--hose-tag-size", type=float, default=DEFAULT_HOSE_TAG_SIZE_M, help="Blade AprilTag size in meters for get_hose_cuboids (default: 0.020).")
     parser.add_argument("--hose-depth-window", type=float, default=0.30, help="Depth window (m) around blade AprilTag for held hose segmentation.")
     parser.add_argument("--hose-max-dist-from-tag", type=float, default=0.30, help="Trim 3D points further than this distance (m) from the blade AprilTag (default: 0.30).")
@@ -1710,13 +1718,16 @@ def parse_args():
     parser.add_argument("--hose-gripper-width-x", type=float, default=0.10, help="X width (m) of the gripper exclusion rectangle above blade AprilTag (default: 0.10).")
     parser.add_argument("--hose-cluster-radius", type=float, default=0.045, help="3D region-growing radius (m) linking self-occluded hose segments (default: 0.045).")
     parser.add_argument("--hose-cuboid-size", type=float, default=0.025, help="Side length (m) of each hose collision cuboid.")
-    parser.add_argument("--hose-max-held-points", type=int, default=DEFAULT_HOSE_MAX_HELD_POINTS, help="Reject pick as entangled if segmented held-hose point cloud exceeds this count (default: 15000).")
+    parser.add_argument("--hose-max-held-voxels", type=int, default=DEFAULT_HOSE_MAX_HELD_VOXELS, help=f"Reject pick as entangled if occupied 3D voxels exceed this count (default: {DEFAULT_HOSE_MAX_HELD_VOXELS}).")
+    parser.add_argument("--hose-entanglement-voxel-size", type=float, default=DEFAULT_HOSE_ENTANGLEMENT_VOXEL_M, help="3D voxel size (m) for hose entanglement voxel counting (default: 0.005).")
+    parser.add_argument("--hose-min-points-per-voxel", type=int, default=DEFAULT_HOSE_MIN_POINTS_PER_VOXEL, help=f"Min 3D points per 5mm voxel to reject flying-pixel noise (default: {DEFAULT_HOSE_MIN_POINTS_PER_VOXEL}).")
+    parser.add_argument("--hose-min-voxel-neighbors", type=int, default=DEFAULT_HOSE_MIN_VOXEL_NEIGHBORS, help=f"Min neighboring dense voxels to keep a voxel (default: {DEFAULT_HOSE_MIN_VOXEL_NEIGHBORS}).")
     parser.add_argument("--hose-tag-timeout", type=float, default=10.0, help="Max seconds to wait for blade AprilTag detection in get_hose_cuboids (default: 10.0).")
     parser.add_argument("--fastsam-model", default=FASTSAM_DEFAULT_MODEL, help="FastSAM checkpoint path.")
     parser.add_argument("--depth", choices=("nvidia", "intel"), default="nvidia", help="Depth source: 'nvidia' (Fast-FoundationStereo) or 'intel' (RealSense native depth).")
     parser.add_argument("--ffs-model", type=Path, default=None, help="Optional local ONNX path for Fast-FoundationStereo.")
     parser.add_argument("--extrinsics", type=Path, default=DEFAULT_EXTRINSICS, help="YAML containing the camera-to-TCP transform.")
-    parser.add_argument("--emitter", action=argparse.BooleanOptionalAction, default=True, help="Enable RealSense IR emitter.")
+    parser.add_argument("--emitter", action=argparse.BooleanOptionalAction, default=False, help="Enable RealSense IR emitter.")
     parser.add_argument("--hose-diameter", type=float, default=0.015, help="Known hose diameter (m) for hose-picking.")
     parser.add_argument("--depth-jump-thresh", type=float, default=0.006, help="Sobel depth gradient threshold (m/px) for hose-picking.")
     parser.add_argument("--min-ridge-curvature-factor", type=float, default=0.22, help="Min mean curvature factor for hose-picking.")

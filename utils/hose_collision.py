@@ -27,7 +27,20 @@ from scene_filters import (
 
 DEFAULT_TAG_ID = 14
 DEFAULT_TAG_SIZE_M = 0.020  # 20 mm
-DEFAULT_MAX_HELD_POINTS = 4000
+DEFAULT_ENTANGLEMENT_VOXEL_M = 0.005  # 5 mm voxels
+DEFAULT_MAX_HELD_VOXELS = 800
+DEFAULT_MIN_POINTS_PER_VOXEL = 4
+DEFAULT_MIN_VOXEL_NEIGHBORS = 3
+DEFAULT_VOXEL_NEIGHBOR_RADIUS_M = 0.06
+
+
+def count_occupied_voxels(points_3d: np.ndarray, voxel_size_m: float = DEFAULT_ENTANGLEMENT_VOXEL_M) -> int:
+    """Count unique occupied 3D voxels (distance-invariant physical surface proxy)."""
+    pts = np.asarray(points_3d, dtype=np.float64).reshape(-1, 3)
+    if len(pts) == 0 or voxel_size_m <= 0.0:
+        return 0
+    coords = np.floor(pts / float(voxel_size_m)).astype(np.int64)
+    return int(len(np.unique(coords, axis=0)))
 
 
 def list_connected_realsense_devices() -> list[tuple[str, str]]:
@@ -97,6 +110,196 @@ def _fill_splat_holes(depth_m: np.ndarray, max_neighbor_spread_m: float = 0.03) 
     return out
 
 
+def _filter_dense_voxels(
+    pts: np.ndarray,
+    voxel_size_m: float = 0.005,
+    min_points_per_voxel: int = DEFAULT_MIN_POINTS_PER_VOXEL,
+    min_voxel_neighbors: int = DEFAULT_MIN_VOXEL_NEIGHBORS,
+    neighbor_radius_m: float = DEFAULT_VOXEL_NEIGHBOR_RADIUS_M,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Voxelize 3D points and mark dense, non-isolated voxels.
+
+    1. Removes voxels containing fewer than ``min_points_per_voxel`` 3D points.
+    2. Removes isolated voxels with fewer than ``min_voxel_neighbors`` dense voxels
+       (including self) within ``neighbor_radius_m``.
+
+    Returns:
+        (vox_centers, inv, dense_vox_mask, dense_pt_mask)
+    """
+    n = len(pts)
+    if n == 0:
+        empty_centers = np.empty((0, 3), dtype=np.float64)
+        empty_inv = np.empty((0,), dtype=np.int64)
+        empty_bool = np.zeros((0,), dtype=bool)
+        return empty_centers, empty_inv, empty_bool, empty_bool
+
+    vox = float(voxel_size_m)
+    vox_coords, inv, vox_counts = np.unique(
+        np.floor(pts / vox).astype(np.int64),
+        axis=0,
+        return_inverse=True,
+        return_counts=True,
+    )
+    vox_centers = (vox_coords.astype(np.float64) + 0.5) * vox
+
+    # 1. Per-voxel minimum point density
+    dense = vox_counts >= max(1, int(min_points_per_voxel))
+    if not np.any(dense):
+        return vox_centers, inv, dense, np.zeros(n, dtype=bool)
+
+    # 2. 3D radius outlier removal on dense voxels
+    if int(min_voxel_neighbors) > 1 and float(neighbor_radius_m) > 0.0:
+        dense_idx = np.flatnonzero(dense)
+        dense_tree = cKDTree(vox_centers[dense_idx])
+        nb_counts = dense_tree.query_ball_point(
+            vox_centers[dense_idx], r=float(neighbor_radius_m), return_length=True
+        )
+        dense[dense_idx] = nb_counts >= int(min_voxel_neighbors)
+
+    return vox_centers, inv, dense, dense[inv]
+
+
+def _grow_3d_voxel_cluster(
+    pts_tag: np.ndarray,
+    seed_mask: np.ndarray,
+    cluster_radius_m: float,
+    voxel_size_m: float = 0.005,
+    min_points_per_voxel: int = DEFAULT_MIN_POINTS_PER_VOXEL,
+    min_voxel_neighbors: int = DEFAULT_MIN_VOXEL_NEIGHBORS,
+    neighbor_radius_m: float = DEFAULT_VOXEL_NEIGHBOR_RADIUS_M,
+) -> np.ndarray:
+    """Run 3D Euclidean BFS over dense voxelized points starting from voxels overlapping ``seed_mask``."""
+    n = len(pts_tag)
+    if n == 0 or not np.any(seed_mask):
+        return np.zeros(n, dtype=bool)
+
+    vox_centers, inv, dense, _ = _filter_dense_voxels(
+        pts_tag,
+        voxel_size_m=voxel_size_m,
+        min_points_per_voxel=min_points_per_voxel,
+        min_voxel_neighbors=min_voxel_neighbors,
+        neighbor_radius_m=neighbor_radius_m,
+    )
+    if not np.any(dense):
+        return np.zeros(n, dtype=bool)
+
+    seed_voxels = np.unique(inv[seed_mask])
+    seed_voxels = seed_voxels[dense[seed_voxels]]
+    if len(seed_voxels) == 0:
+        return np.zeros(n, dtype=bool)
+
+    # 3. 3D BFS restricted strictly to dense voxels
+    dense_idx = np.flatnonzero(dense)
+    full_to_dense = np.full(len(vox_centers), -1, dtype=np.int64)
+    full_to_dense[dense_idx] = np.arange(len(dense_idx), dtype=np.int64)
+    dense_centers = vox_centers[dense_idx]
+    tree = cKDTree(dense_centers)
+
+    visited_dense = np.zeros(len(dense_idx), dtype=bool)
+    queue = deque()
+    for s_full in seed_voxels.tolist():
+        s_d = int(full_to_dense[s_full])
+        if s_d >= 0 and not visited_dense[s_d]:
+            visited_dense[s_d] = True
+            queue.append(s_d)
+
+    radius = float(cluster_radius_m)
+    while queue:
+        u = queue.popleft()
+        for nb in tree.query_ball_point(dense_centers[u], r=radius):
+            if not visited_dense[nb]:
+                visited_dense[nb] = True
+                queue.append(nb)
+
+    visited_full = np.zeros(len(vox_centers), dtype=bool)
+    visited_full[dense_idx[visited_dense]] = True
+    return visited_full[inv]
+
+
+def compute_gripper_exclusion_mask(
+    depth_m: np.ndarray,
+    intrinsics,
+    tag: dict,
+    max_y_tag_m: float = 0.02,
+    gripper_width_x_m: float = 0.10,
+    max_dist_from_tag_m: float = 0.30,
+    robot_cluster_radius_m: float = 0.02,
+    voxel_size_m: float = 0.005,
+    min_points_per_voxel: int = DEFAULT_MIN_POINTS_PER_VOXEL,
+    min_voxel_neighbors: int = DEFAULT_MIN_VOXEL_NEIGHBORS,
+):
+    """Segment out the robot gripper/arm above ``max_y_tag_m`` via 3D Euclidean region growing.
+
+    Restricts candidate robot points to ``y_tag > max_y_tag_m`` (within ``max_dist_from_tag_m``),
+    seeds from the gripper zone centered on the AprilTag (``|x_tag| <= gripper_width_x_m / 2``
+    just above ``max_y_tag_m``), and grows in 3D through connected dense robot/wrist/arm voxels so
+    angled arms are cleanly removed without touching separate hose ends curling upward nearby.
+    """
+    pts_cam, rows, cols, _ = depth_to_point_cloud(depth_m, intrinsics, depth_scale=1.0)
+    robot_mask = np.zeros(depth_m.shape, dtype=bool)
+    empty = np.empty((0, 3), dtype=np.float32)
+    if len(pts_cam) == 0:
+        return robot_mask, empty, empty
+
+    t_tag = np.asarray(tag["pose_camera"][:3, 3], dtype=np.float64)
+    T_cam_to_tag = np.linalg.inv(np.asarray(tag["pose_camera"], dtype=np.float64))
+    pts_tag_all = (
+        pts_cam.astype(np.float64) @ T_cam_to_tag[:3, :3].T + T_cam_to_tag[:3, 3]
+    ).astype(np.float32)
+
+    # Use camera-vertical (-Y_cam) and camera-horizontal (+X_cam) relative to t_tag so noisy
+    # solvePnP pitch/roll on small AprilTags never tilts the max_y_tag_m cut down into the hose.
+    rel_cam = pts_cam.astype(np.float64) - t_tag.reshape(1, 3)
+    dist_from_tag = np.linalg.norm(rel_cam, axis=1)
+    right_from_tag = rel_cam[:, 0]
+    up_from_tag = -rel_cam[:, 1]
+
+    above_cut = (dist_from_tag <= float(max_dist_from_tag_m)) & (up_from_tag > float(max_y_tag_m))
+    if not np.any(above_cut):
+        return robot_mask, empty, empty
+
+    above_rows = rows[above_cut]
+    above_cols = cols[above_cut]
+    above_pts_cam = pts_cam[above_cut]
+    above_pts_tag = pts_tag_all[above_cut]
+    above_right = right_from_tag[above_cut]
+    above_up = up_from_tag[above_cut]
+
+    # Seed from the gripper zone directly above max_y_tag_m centered on the AprilTag in X
+    half_gripper_x = 0.5 * float(gripper_width_x_m)
+    seed_mask = (np.abs(above_right) <= half_gripper_x) & (
+        above_up <= float(max_y_tag_m) + 0.08
+    )
+    if not np.any(seed_mask):
+        # Fallback: seed from any point inside the gripper X band above max_y_tag_m
+        seed_mask = np.abs(above_right) <= half_gripper_x
+    if not np.any(seed_mask):
+        return robot_mask, empty, empty
+
+    is_robot = _grow_3d_voxel_cluster(
+        above_pts_cam,
+        seed_mask,
+        cluster_radius_m=robot_cluster_radius_m,
+        voxel_size_m=voxel_size_m,
+        min_points_per_voxel=min_points_per_voxel,
+        min_voxel_neighbors=min_voxel_neighbors,
+    )
+    if not np.any(is_robot):
+        return robot_mask, empty, empty
+
+    # Absorb fringe/edge points above max_y_tag_m within 1 cm of the robot cluster so no
+    # boundary halo leaks into the remaining hose points.
+    robot_tree = cKDTree(above_pts_cam[is_robot])
+    robot_margin_m = max(0.01, float(voxel_size_m) * 2.0)
+    non_robot_idx = np.flatnonzero(~is_robot)
+    if len(non_robot_idx) > 0:
+        dists, _ = robot_tree.query(above_pts_cam[non_robot_idx], k=1, distance_upper_bound=robot_margin_m)
+        is_robot[non_robot_idx[np.isfinite(dists)]] = True
+
+    robot_mask[above_rows[is_robot], above_cols[is_robot]] = True
+    return robot_mask, above_pts_cam[is_robot], above_pts_tag[is_robot]
+
+
 def segment_held_object(
     depth_m: np.ndarray,
     intrinsics,
@@ -111,20 +314,20 @@ def segment_held_object(
     cluster_radius_m: float = 0.045,
     seed_radius_m: float = 0.05,
     voxel_size_m: float = 0.005,
+    robot_cluster_radius_m: float = 0.02,
+    min_points_per_voxel: int = DEFAULT_MIN_POINTS_PER_VOXEL,
+    min_voxel_neighbors: int = DEFAULT_MIN_VOXEL_NEIGHBORS,
     depth_jump_thresh_m: float | None = None,
 ):
     """Mask the single object held by the gripper relative to the blade AprilTag using 3D region growing.
 
-    1. Transforms valid depth points into the AprilTag frame and applies a 3D crop:
-       - trims every point further than ``max_dist_from_tag_m`` (default 0.30 m) from the AprilTag,
-       - excludes ONLY the gripper rectangle directly above the AprilTag
-         (``y_tag > max_y_tag_m`` and ``|x_tag| <= gripper_width_x_m / 2``) so hose ends
-         curling upward to the left/right of the gripper are preserved,
-       - keeps points within ``[min_y_tag_m, max_roi_y_tag_m]`` vertically,
-         ``+/- max_x_tag_m`` horizontally, and ``+/- depth_window_m`` in depth.
-    2. Quantizes surviving 3D points onto a ``voxel_size_m`` grid and runs permissive 3D
-       Euclidean region growing (radius ``cluster_radius_m``, default 4.5 cm) seeded from points
-       near the blade AprilTag so self-occluded hose jumps stay connected.
+    1. Segments out the robot gripper/arm above ``max_y_tag_m`` using dense 3D Euclidean region growing
+       seeded at the gripper zone above the AprilTag (``compute_gripper_exclusion_mask``).
+    2. Applies the 3D ROI around the tag (trimming points further than ``max_dist_from_tag_m``)
+       excluding the segmented robot mask so separate hose ends curling upward remain intact.
+    3. Runs permissive dense 3D Euclidean region growing (radius ``cluster_radius_m``, default 4.5 cm)
+       seeded near the blade AprilTag so self-occluded hose jumps stay connected while sparse
+       flying-pixel noise and disconnected background artifacts are rejected.
 
     Returns:
         held_mask: (H, W) bool mask of the held object.
@@ -143,19 +346,34 @@ def segment_held_object(
         pts_cam.astype(np.float64) @ T_cam_to_tag[:3, :3].T + T_cam_to_tag[:3, 3]
     ).astype(np.float32)
 
-    # 1. Trim points further than max_dist_from_tag_m from the AprilTag and exclude the gripper rectangle
-    dist_from_tag = np.linalg.norm(pts_tag_all, axis=1)
-    half_gripper_x = 0.5 * float(gripper_width_x_m)
-    in_gripper_rect = (pts_tag_all[:, 1] > float(max_y_tag_m)) & (
-        np.abs(pts_tag_all[:, 0]) <= half_gripper_x
+    # 1. Segment out the robot gripper/arm above max_y_tag_m via dense 3D region growing
+    robot_mask, _, _ = compute_gripper_exclusion_mask(
+        depth_m,
+        intrinsics,
+        tag,
+        max_y_tag_m=max_y_tag_m,
+        gripper_width_x_m=gripper_width_x_m,
+        max_dist_from_tag_m=max_dist_from_tag_m,
+        robot_cluster_radius_m=robot_cluster_radius_m,
+        voxel_size_m=voxel_size_m,
+        min_points_per_voxel=min_points_per_voxel,
+        min_voxel_neighbors=min_voxel_neighbors,
     )
+
+    # 2. Trim points further than max_dist_from_tag_m from the AprilTag and exclude the robot cluster
+    t_tag = np.asarray(tag["pose_camera"][:3, 3], dtype=np.float64)
+    rel_cam = pts_cam.astype(np.float64) - t_tag.reshape(1, 3)
+    dist_from_tag = np.linalg.norm(rel_cam, axis=1)
+    right_from_tag = rel_cam[:, 0]
+    up_from_tag = -rel_cam[:, 1]
+    in_robot = robot_mask[rows, cols]
     in_3d_roi = (
         (dist_from_tag <= float(max_dist_from_tag_m))
-        & (~in_gripper_rect)
+        & (~in_robot)
         & (np.abs(pts_cam[:, 2] - z_tag) <= float(depth_window_m))
-        & (pts_tag_all[:, 1] <= float(max_roi_y_tag_m))
-        & (pts_tag_all[:, 1] >= float(min_y_tag_m))
-        & (np.abs(pts_tag_all[:, 0]) <= float(max_x_tag_m))
+        & (up_from_tag <= float(max_roi_y_tag_m))
+        & (up_from_tag >= float(min_y_tag_m))
+        & (np.abs(right_from_tag) <= float(max_x_tag_m))
     )
     if not np.any(in_3d_roi):
         return held_mask, empty, empty
@@ -165,44 +383,24 @@ def segment_held_object(
     roi_pts_cam = pts_cam[in_3d_roi]
     roi_pts_tag = pts_tag_all[in_3d_roi]
 
-    # 2. Voxelize surviving 3D points for fast 3D Euclidean region growing
-    vox = float(voxel_size_m)
-    vox_coords, inv = np.unique(
-        np.floor(roi_pts_tag / vox).astype(np.int64), axis=0, return_inverse=True
-    )
-    vox_centers = (vox_coords.astype(np.float64) + 0.5) * vox
-
-    # Seed from voxels within seed_radius_m of the AprilTag origin OR overlapping the tag polygon
+    # 3. Seed from points within seed_radius_m of the AprilTag origin OR overlapping the tag polygon
     h, w = depth_m.shape
     tag_poly = np.zeros((h, w), dtype=np.uint8)
     corners = np.rint(np.asarray(tag["corners"], dtype=np.float32)).astype(np.int32).reshape(-1, 2)
     cv2.fillConvexPoly(tag_poly, corners, 1)
     tag_poly = cv2.dilate(tag_poly, np.ones((5, 5), dtype=np.uint8), iterations=1)
 
-    seed_voxels = set(np.flatnonzero(np.linalg.norm(vox_centers, axis=1) <= float(seed_radius_m)).tolist())
-    on_tag_pix = tag_poly[roi_rows, roi_cols] > 0
-    if np.any(on_tag_pix):
-        seed_voxels.update(np.unique(inv[on_tag_pix]).tolist())
-    if not seed_voxels:
-        return held_mask, empty, empty
-
-    # 3. 3D BFS over cKDTree within cluster_radius_m
-    tree = cKDTree(vox_centers)
-    visited = np.zeros(len(vox_centers), dtype=bool)
-    queue = deque()
-    for s_idx in seed_voxels:
-        visited[s_idx] = True
-        queue.append(s_idx)
-
-    radius = float(cluster_radius_m)
-    while queue:
-        u = queue.popleft()
-        for nb in tree.query_ball_point(vox_centers[u], r=radius):
-            if not visited[nb]:
-                visited[nb] = True
-                queue.append(nb)
-
-    keep = visited[inv]
+    seed_mask = (np.linalg.norm(roi_pts_cam - t_tag.reshape(1, 3), axis=1) <= float(seed_radius_m)) | (
+        tag_poly[roi_rows, roi_cols] > 0
+    )
+    keep = _grow_3d_voxel_cluster(
+        roi_pts_cam,
+        seed_mask,
+        cluster_radius_m=cluster_radius_m,
+        voxel_size_m=voxel_size_m,
+        min_points_per_voxel=min_points_per_voxel,
+        min_voxel_neighbors=min_voxel_neighbors,
+    )
     if not np.any(keep):
         return held_mask, empty, empty
 
@@ -413,8 +611,11 @@ def run(args):
         min_y_tag_m=args.min_y_tag,
         max_x_tag_m=args.max_x_tag,
         cluster_radius_m=args.cluster_radius,
+        min_points_per_voxel=args.min_points_per_voxel,
+        min_voxel_neighbors=args.min_voxel_neighbors,
     )
-    entangled = len(held_pts_tag) > int(args.max_held_points)
+    num_held_voxels = count_occupied_voxels(held_pts_tag, voxel_size_m=args.entanglement_voxel_size)
+    entangled = num_held_voxels > int(args.max_held_voxels)
     accepted = not entangled
     cuboids = (
         []
@@ -429,9 +630,9 @@ def run(args):
 
     tvec = tag["pose_camera"][:3, 3]
     status_txt = (
-        f"REJECTED (entanglement: {len(held_pts_tag)} > {args.max_held_points} pts)"
+        f"REJECTED (entanglement: {num_held_voxels} > {args.max_held_voxels} voxels, {len(held_pts_tag)} pts)"
         if entangled
-        else f"ACCEPTED ({len(held_pts_tag)} <= {args.max_held_points} pts)"
+        else f"ACCEPTED ({num_held_voxels} <= {args.max_held_voxels} voxels, {len(held_pts_tag)} pts)"
     )
     print(
         f"Detected AprilTag ID {tag['id']} at z={tvec[2]:.3f}m | "
@@ -448,17 +649,36 @@ def run(args):
         return
 
     # Visualize in Viser
+    gripper_mask, gripper_pts_cam, _ = compute_gripper_exclusion_mask(
+        depth_m,
+        intrinsics,
+        tag,
+        max_y_tag_m=args.max_y_tag,
+        gripper_width_x_m=args.gripper_width_x,
+        max_dist_from_tag_m=args.max_dist_from_tag,
+        min_points_per_voxel=args.min_points_per_voxel,
+        min_voxel_neighbors=args.min_voxel_neighbors,
+    )
     server = viser.ViserServer(port=args.viser_port)
     scene_pts, rows, cols, _ = depth_to_point_cloud(depth_m, intrinsics, depth_scale=1.0)
     if len(scene_pts) > 0:
         valid_vis = scene_pts[:, 2] <= float(args.max_vis_depth)
-        scene_pts = scene_pts[valid_vis]
-        scene_rgb = color_image[rows[valid_vis], cols[valid_vis], ::-1]
+        scene_pts_vis = scene_pts[valid_vis]
+        rows_vis, cols_vis = rows[valid_vis], cols[valid_vis]
+        scene_rgb = color_image[rows_vis, cols_vis, ::-1]
         server.scene.add_point_cloud(
             "/scene",
-            points=scene_pts,
+            points=scene_pts_vis,
             colors=scene_rgb,
             point_size=0.002,
+            point_shape="rounded",
+        )
+    if len(gripper_pts_cam) > 0:
+        server.scene.add_point_cloud(
+            "/gripper_exclusion",
+            points=gripper_pts_cam,
+            colors=(220, 60, 60),
+            point_size=0.003,
             point_shape="rounded",
         )
 
@@ -466,7 +686,7 @@ def run(args):
         server.scene.add_point_cloud(
             "/held_object",
             points=held_pts_cam,
-            colors=(255, 60, 60) if entangled else (0, 255, 100),
+            colors=(255, 160, 0) if entangled else (0, 255, 100),
             point_size=0.003,
             point_shape="rounded",
         )
@@ -494,11 +714,14 @@ def run(args):
             opacity=0.65,
         )
 
-    # 2D annotated overlay in Viser GUI panel
+    # 2D annotated overlay in Viser GUI panel (green = held hose, red = hardcoded gripper exclusion mask)
     preview = color_image.copy()
+    overlay = preview.copy()
+    if np.any(gripper_mask):
+        overlay[gripper_mask] = (0, 0, 220)
     if np.any(held_mask):
-        overlay = preview.copy()
-        overlay[held_mask] = (0, 60, 255) if entangled else (0, 255, 100)
+        overlay[held_mask] = (0, 165, 255) if entangled else (0, 255, 100)
+    if np.any(gripper_mask) or np.any(held_mask):
         preview = cv2.addWeighted(preview, 0.6, overlay, 0.4, 0.0)
     cuboid_bgr = ((0, 165, 255), (0, 255, 255), (255, 0, 255))
     for cuboid, col in zip(cuboids, cuboid_bgr):
@@ -513,7 +736,8 @@ def run(args):
         server.gui.add_markdown(
             f"**Tag ID:** `{tag['id']}` (z={tvec[2]:.3f}m)\n\n"
             f"**Entanglement test:** `{'REJECTED' if entangled else 'ACCEPTED'}` "
-            f"(`{len(held_pts_tag)}` / `{args.max_held_points}` pts)\n\n"
+            f"(`{num_held_voxels}` / `{args.max_held_voxels}` voxels @ {args.entanglement_voxel_size * 1000:.0f}mm, "
+            f"`{len(held_pts_tag)}` pts)\n\n"
             f"**Cuboids:** `{len(cuboids)}`"
         )
         server.gui.add_image(
@@ -597,10 +821,28 @@ def parse_args():
         help="Side length (m) of the 3 collision cuboids placed on the hose mask (default: 0.025).",
     )
     parser.add_argument(
-        "--max-held-points",
+        "--max-held-voxels",
         type=int,
-        default=DEFAULT_MAX_HELD_POINTS,
-        help="Reject pick as entangled if segmented held-hose point cloud exceeds this count (default: 15000).",
+        default=DEFAULT_MAX_HELD_VOXELS,
+        help="Reject pick as entangled if occupied 3D voxels exceed this count (default: 550).",
+    )
+    parser.add_argument(
+        "--entanglement-voxel-size",
+        type=float,
+        default=DEFAULT_ENTANGLEMENT_VOXEL_M,
+        help="3D voxel size (m) used for distance-invariant entanglement voxel counting (default: 0.005).",
+    )
+    parser.add_argument(
+        "--min-points-per-voxel",
+        type=int,
+        default=DEFAULT_MIN_POINTS_PER_VOXEL,
+        help="Min 3D points required inside a 5mm voxel to keep it as dense (drops flying-pixel noise, default: 4).",
+    )
+    parser.add_argument(
+        "--min-voxel-neighbors",
+        type=int,
+        default=DEFAULT_MIN_VOXEL_NEIGHBORS,
+        help="Min neighboring dense voxels within 1.2cm (including self) to keep a voxel before region growing (default: 3).",
     )
     parser.add_argument("--width", type=int, default=1280, help="Color & depth stream width.")
     parser.add_argument("--height", type=int, default=720, help="Color & depth stream height.")

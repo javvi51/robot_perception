@@ -931,7 +931,7 @@ def camera_y_dist_to_tag(grasps_cam, camera_to_tcp, tag_pose_camera):
 # region Fast-FoundationStereo
 
 FFS_HF_REPO_ID = "nvidia/c-fast-foundationstereo"
-FFS_HF_ONNX_FILENAME = "onnx/c_fast_foundationstereo_bp2_dynbatch_480x736.onnx"
+FFS_HF_ONNX_FILENAME = "onnx/c_fast_foundationstereo_bp2_dynbatch_dynhw.onnx"
 FFS_MODEL_HEIGHT = 480
 FFS_MODEL_WIDTH = 736
 _IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3, 1, 1)
